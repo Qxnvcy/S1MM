@@ -1,0 +1,61 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    In-game mod manager for Schedule I (MelonLoader 0.7, IL2CPP build).
+    References come from the local game install; override with: dotnet build -p:GameDir="D:\path\to\Schedule I"
+  -->
+  <PropertyGroup>
+    <TargetFramework>net6.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <LangVersion>latest</LangVersion>
+    <AssemblyName>S1MM.InGame</AssemblyName>
+    <RootNamespace>S1MM.InGame</RootNamespace>
+    <Authors>Qxnvcy</Authors>
+    <Company>Qxnvcy</Company>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+    <CopyLocalLockFileAssemblies>false</CopyLocalLockFileAssemblies>
+    <GameDir Condition="'$(GameDir)' == ''">C:\Program Files (x86)\Steam\steamapps\common\Schedule I</GameDir>
+    <MLDir>$(GameDir)\MelonLoader</MLDir>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Reference Include="MelonLoader"><HintPath>$(MLDir)\net6\MelonLoader.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Il2CppInterop.Runtime"><HintPath>$(MLDir)\net6\Il2CppInterop.Runtime.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Il2CppInterop.Common"><HintPath>$(MLDir)\net6\Il2CppInterop.Common.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Il2Cppmscorlib"><HintPath>$(MLDir)\Il2CppAssemblies\Il2Cppmscorlib.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="UnityEngine"><HintPath>$(MLDir)\Il2CppAssemblies\UnityEngine.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="UnityEngine.CoreModule"><HintPath>$(MLDir)\Il2CppAssemblies\UnityEngine.CoreModule.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="UnityEngine.IMGUIModule"><HintPath>$(MLDir)\Il2CppAssemblies\UnityEngine.IMGUIModule.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="UnityEngine.UI"><HintPath>$(MLDir)\Il2CppAssemblies\UnityEngine.UI.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="UnityEngine.ImageConversionModule"><HintPath>$(MLDir)\Il2CppAssemblies\UnityEngine.ImageConversionModule.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="UnityEngine.TextRenderingModule"><HintPath>$(MLDir)\Il2CppAssemblies\UnityEngine.TextRenderingModule.dll</HintPath><Private>false</Private></Reference>
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- The mod menu's own icon. Regenerate: iconmaker -&#45;menu Assets/menu-128.png (tools/IconMaker). -->
+    <EmbeddedResource Include="Assets\menu-128.png" LogicalName="s1mm.png" />
+    <!-- The mod manager's artwork. Regenerate: iconmaker -&#45;art ..\S1MM.App\Art.xaml Assets -->
+    <EmbeddedResource Include="Assets\art-*.png" LogicalName="%(Filename)%(Extension)" />
+  </ItemGroup>
+
+  <!-- Version constants for the menu, generated from Directory.Build.props. -->
+  <Target Name="WriteBuildInfo" BeforeTargets="BeforeCompile;CoreCompile">
+    <PropertyGroup>
+      <VersionLabel>$(Version)</VersionLabel>
+      <VersionLabel Condition="'$(PreRelease)' == 'true'">$(Version) (Pre-Release)</VersionLabel>
+    </PropertyGroup>
+    <ItemGroup>
+      <BuildInfoLine Include="namespace S1MM.InGame%3B" />
+      <BuildInfoLine Include="internal static class BuildInfo { public const string Version = &quot;$(Version)&quot;%3B public const string Label = &quot;$(VersionLabel)&quot;%3B }" />
+    </ItemGroup>
+    <WriteLinesToFile File="$(IntermediateOutputPath)BuildInfo.g.cs" Lines="@(BuildInfoLine)" Overwrite="true" WriteOnlyWhenDifferent="true" />
+    <ItemGroup>
+      <Compile Include="$(IntermediateOutputPath)BuildInfo.g.cs" />
+      <FileWrites Include="$(IntermediateOutputPath)BuildInfo.g.cs" />
+    </ItemGroup>
+  </Target>
+
+</Project>
+
+

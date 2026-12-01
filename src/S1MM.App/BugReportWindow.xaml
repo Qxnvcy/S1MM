@@ -1,0 +1,28 @@
+<Window x:Class="S1MM.App.BugReportWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Report a bug" Width="640" Height="600" MinWidth="480" MinHeight="460"
+        Style="{StaticResource DarkWindow}" WindowStartupLocation="CenterOwner" ShowInTaskbar="False"
+        Icon="pack://application:,,,/Assets/s1mm.ico">
+    <DockPanel Margin="16">
+        <StackPanel DockPanel.Dock="Top">
+            <TextBlock Text="Short title" Foreground="{StaticResource FgDim}" />
+            <TextBox x:Name="TitleBox" Margin="0,4,0,10" MaxLength="120" TextChanged="Input_Changed" />
+            <TextBlock Text="What were you doing, and what went wrong?" Foreground="{StaticResource FgDim}" />
+            <TextBox x:Name="DescriptionBox" Margin="0,4,0,10" Height="90" MaxLength="2000" AcceptsReturn="True" TextWrapping="Wrap"
+                     VerticalContentAlignment="Top" VerticalScrollBarVisibility="Auto" TextChanged="Input_Changed" />
+            <CheckBox x:Name="LogBox" Content="Include recent log lines (names and keys are removed)" Click="Input_Changed" Margin="0,0,0,10" />
+            <TextBlock Text="This is what will be sent:" Foreground="{StaticResource FgDim}" Margin="0,0,0,4" />
+        </StackPanel>
+        <StackPanel DockPanel.Dock="Bottom">
+            <TextBlock Foreground="{StaticResource Warn}" TextWrapping="Wrap" Margin="0,10,0,0"
+                       Text="Reports are public on GitHub and you need a GitHub account. Your browser opens with this filled in; press Submit there to send it." />
+            <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,12,0,0">
+                <Button Content="Cancel" IsCancel="True" />
+                <Button x:Name="SendBtn" Content="Open on GitHub" Style="{StaticResource AccentButton}" IsEnabled="False" Click="Send_Click" Margin="0" />
+            </StackPanel>
+        </StackPanel>
+        <TextBox x:Name="PreviewBox" IsReadOnly="True" TextWrapping="Wrap" VerticalContentAlignment="Top"
+                 VerticalScrollBarVisibility="Auto" FontFamily="Consolas" FontSize="12" />
+    </DockPanel>
+</Window>

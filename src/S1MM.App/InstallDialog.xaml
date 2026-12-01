@@ -1,0 +1,31 @@
+<Window x:Class="S1MM.App.InstallDialog"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Install mod" Height="520" Width="720" MinHeight="360" MinWidth="520"
+        Style="{StaticResource DarkWindow}" WindowStartupLocation="CenterOwner" ShowInTaskbar="False"
+        Icon="pack://application:,,,/Assets/s1mm.ico">
+    <DockPanel Margin="16">
+        <StackPanel DockPanel.Dock="Top">
+            <TextBlock Text="Mod name" Foreground="{StaticResource FgDim}" />
+            <TextBox x:Name="NameBox" Margin="0,4,0,10" FontSize="14" />
+            <TextBlock x:Name="SummaryText" Foreground="{StaticResource FgDim}" TextWrapping="Wrap" Margin="0,0,0,6" />
+            <ItemsControl x:Name="WarningsList" Margin="0,0,0,6">
+                <ItemsControl.ItemTemplate>
+                    <DataTemplate>
+                        <TextBlock Text="{Binding StringFormat=⚠ {0}}" Foreground="{StaticResource Warn}" TextWrapping="Wrap" Margin="0,2" />
+                    </DataTemplate>
+                </ItemsControl.ItemTemplate>
+            </ItemsControl>
+        </StackPanel>
+        <StackPanel DockPanel.Dock="Bottom" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,12,0,0">
+            <Button Content="Cancel" IsCancel="True" Click="Cancel_Click" />
+            <Button x:Name="InstallBtn" Content="Install" Style="{StaticResource AccentButton}" IsDefault="True" Click="Install_Click" Margin="0" />
+        </StackPanel>
+        <DataGrid x:Name="FilesGrid" IsReadOnly="True">
+            <DataGrid.Columns>
+                <DataGridTextColumn Header="Destination (in game folder)" Binding="{Binding TargetRelative}" Width="2*" />
+                <DataGridTextColumn Header="Note" Binding="{Binding Note}" Width="*" />
+            </DataGrid.Columns>
+        </DataGrid>
+    </DockPanel>
+</Window>

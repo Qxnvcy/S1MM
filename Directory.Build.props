@@ -1,0 +1,12 @@
+<Project>
+
+  <!--
+    The release version, in one place: the mod manager, the in-game mod menu and the GitHub release tag
+    (v$(Version)) all match. Set PreRelease to false for a full release; the mod menu then drops "(Pre-Release)".
+  -->
+  <PropertyGroup>
+    <Version>1.3.0</Version>
+    <PreRelease>false</PreRelease>
+  </PropertyGroup>
+
+</Project>
