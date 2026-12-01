@@ -1,0 +1,525 @@
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using SharpCompress.Archives;
+
+namespace S1MM.Core;
+
+public sealed record PlannedFile(string SourcePath, string TargetRelative, bool Overwrites, bool Skipped, string? Reason = null);
+
+public sealed class InstallPlan
+{
+    public required string StagingDir { get; init; }
+    public List<PlannedFile> Files { get; } = new();
+    public List<string> Warnings { get; } = new();
+    /// <summary>Files (relative to game root) to delete because the install supersedes them.</summary>
+    public List<string> Removals { get; } = new();
+    public string SuggestedName { get; set; } = "";
+    public string? SuggestedVersion { get; set; }
+    public bool IsMelonLoader { get; set; }
+}
+
+/// <summary>
+/// Installs mods from .zip/.7z/.rar archives or loose .dll files, working out
+/// where each file belongs (Mods / Plugins / UserLibs / UserData / game root).
+/// </summary>
+public sealed class ModInstaller
+{
+    private static readonly string[] KnownFolders = { "Mods", "Plugins", "UserLibs", "UserData", "MelonLoader" };
+    private static readonly string[] DocExtensions = { ".md", ".txt", ".pdf", ".url", ".html", ".htm", ".rtf", ".png", ".jpg", ".jpeg", ".gif", ".webp" };
+    private static readonly string[] DocNames = { "readme", "license", "licence", "changelog", "credits", "install", "instructions" };
+
+    private readonly GameInstall _game;
+    private readonly InstallRegistry _registry;
+
+    public ModInstaller(GameInstall game, InstallRegistry registry)
+    {
+        _game = game;
+        _registry = registry;
+    }
+
+    public static bool IsSupportedFile(string path) =>
+        Path.GetExtension(path).ToLowerInvariant() is ".zip" or ".7z" or ".rar" or ".dll";
+
+    /// <summary>Extracts (if needed) and works out where everything goes. Nothing in the game folder is touched.</summary>
+    public InstallPlan Plan(string sourcePath)
+    {
+        if (!File.Exists(sourcePath)) throw new FileNotFoundException("Mod file not found", sourcePath);
+        var staging = Path.Combine(Path.GetTempPath(), "S1MM", "staging", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(staging);
+
+        var ext = Path.GetExtension(sourcePath).ToLowerInvariant();
+        try
+        {
+            if (ext == ".dll")
+                File.Copy(sourcePath, Path.Combine(staging, Path.GetFileName(sourcePath)));
+            else
+                ExtractArchive(sourcePath, staging);
+
+            var plan = new InstallPlan { StagingDir = staging };
+            plan.SuggestedName = CleanArchiveName(Path.GetFileNameWithoutExtension(sourcePath));
+            BuildPlan(plan, staging);
+            return plan;
+        }
+        catch
+        {
+            try { Directory.Delete(staging, true); } catch { /* best effort */ }
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Plans one mod of an unpacked mod pack. The files move into a staging folder of their own, because
+    /// <see cref="Execute"/> deletes the staging folder and the other mods in the pack still need theirs.
+    /// </summary>
+    public InstallPlan PlanPackEntry(string packDir, ModPackEntry entry)
+    {
+        var staging = Path.Combine(Path.GetTempPath(), "S1MM", "staging", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(staging);
+        var plan = new InstallPlan { StagingDir = staging, SuggestedName = entry.Name, SuggestedVersion = entry.Version };
+        var packFull = Path.GetFullPath(packDir).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+        foreach (var rel in entry.Files)
+        {
+            var parts = rel.Split('/', '\\');
+            if (parts.Length < 2 || parts.Contains("..") || !PackFolders.Contains(parts[0], StringComparer.OrdinalIgnoreCase)) continue;
+            var src = Path.GetFullPath(Path.Combine(packDir, Path.Combine(parts)));
+            if (!src.StartsWith(packFull, StringComparison.OrdinalIgnoreCase) || !File.Exists(src)) continue;
+            var dst = Path.Combine(staging, Path.Combine(parts));
+            Directory.CreateDirectory(Path.GetDirectoryName(dst)!);
+            File.Move(src, dst);
+            AddFile(plan, dst, rel);
+            // a disabled mod replaces an enabled copy of itself, not sits next to it
+            if (rel.EndsWith(GameConstants.DisabledSuffix, StringComparison.OrdinalIgnoreCase))
+            {
+                var enabledRel = NormalizeRel(rel[..^GameConstants.DisabledSuffix.Length]);
+                if (File.Exists(ResolveTarget(enabledRel))) plan.Removals.Add(enabledRel);
+            }
+        }
+        if (plan.Files.Count(f => !f.Skipped) == 0) plan.Warnings.Add("Nothing installable was found for this mod in the pack.");
+        return plan;
+    }
+
+    private static readonly string[] PackFolders = { "Mods", "Plugins", "UserLibs", "UserData" };
+
+    /// <summary>Extracts an archive, rejecting entries that would escape the destination (zip-slip).</summary>
+    public static void ExtractArchive(string archivePath, string destDir)
+    {
+        var destFull = Path.GetFullPath(destDir).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+        using var archive = ArchiveFactory.OpenArchive(archivePath);
+        // Solid RAR / 7z archives must be read sequentially; per-entry streams either throw or
+        // re-decompress the whole solid block for every file.
+        if (archive.IsSolid || archive.Type == SharpCompress.Common.ArchiveType.SevenZip)
+        {
+            using var reader = archive.ExtractAllEntries();
+            while (reader.MoveToNextEntry())
+            {
+                var entry = reader.Entry;
+                if (entry.IsDirectory || string.IsNullOrEmpty(entry.Key)) continue;
+                var target = SafeTarget(destFull, entry.Key);
+                using var src = reader.OpenEntryStream();
+                using var dst = File.Create(target);
+                src.CopyTo(dst);
+            }
+            return;
+        }
+        foreach (var entry in archive.Entries)
+        {
+            if (entry.IsDirectory || string.IsNullOrEmpty(entry.Key)) continue;
+            var target = SafeTarget(destFull, entry.Key);
+            using var src = entry.OpenEntryStream();
+            using var dst = File.Create(target);
+            src.CopyTo(dst);
+        }
+    }
+
+    private static string SafeTarget(string destFull, string key)
+    {
+        var rel = key.Replace('\\', '/').TrimStart('/');
+        var target = Path.GetFullPath(Path.Combine(destFull, rel));
+        if (!target.StartsWith(destFull, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException($"Archive entry '{key}' points outside the extraction folder.");
+        Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+        return target;
+    }
+
+    internal static string CleanArchiveName(string name)
+    {
+        // Nexus archives look like "Cool Mod-123-1-2-0-1712345678"
+        var parts = name.Split('-');
+        int cut = parts.Length;
+        while (cut > 1 && parts[cut - 1].Trim().All(char.IsDigit)) cut--;
+        var cleaned = string.Join("-", parts.Take(cut)).Trim();
+        return cleaned.Length > 0 ? cleaned : name;
+    }
+
+    internal static bool IsDocFile(string path)
+    {
+        var ext = Path.GetExtension(path).ToLowerInvariant();
+        var name = Path.GetFileNameWithoutExtension(path).ToLowerInvariant();
+        if (ext is ".md" or ".pdf" or ".url" or ".html" or ".htm" or ".rtf") return true;
+        if (ext == ".txt" && !name.Contains("config")) return true;
+        if (DocNames.Any(d => name.StartsWith(d)) && (ext.Length == 0 || DocExtensions.Contains(ext))) return true;
+        return false;
+    }
+
+    /// <summary>Descends through wrapper folders ("ModName/ModName-1.0/...") that hold nothing else.</summary>
+    internal static string FindContentRoot(string dir)
+    {
+        var current = dir;
+        for (int i = 0; i < 6; i++)
+        {
+            if (HasKnownFolder(current)) return current;
+            var files = Directory.GetFiles(current).Where(f => !IsDocFile(f)).ToList();
+            var dirs = Directory.GetDirectories(current);
+            if (files.Count == 0 && dirs.Length == 1) { current = dirs[0]; continue; }
+            break;
+        }
+        return current;
+    }
+
+    private static bool HasKnownFolder(string dir) =>
+        Directory.GetDirectories(dir).Any(d => KnownFolders.Contains(Path.GetFileName(d), StringComparer.OrdinalIgnoreCase));
+
+    private static string CanonicalFolder(string name) =>
+        KnownFolders.First(k => k.Equals(name, StringComparison.OrdinalIgnoreCase));
+
+    private void BuildPlan(InstallPlan plan, string staging)
+    {
+        var root = FindContentRoot(staging);
+
+        // MelonLoader itself: version.dll + MelonLoader/ folder → game root.
+        bool isMl = File.Exists(Path.Combine(root, "version.dll")) &&
+                    Directory.GetDirectories(root).Any(d => Path.GetFileName(d).Equals("MelonLoader", StringComparison.OrdinalIgnoreCase));
+        if (isMl)
+        {
+            plan.IsMelonLoader = true;
+            plan.SuggestedName = "MelonLoader";
+            foreach (var f in Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories))
+                AddFile(plan, f, NormalizeRel(Path.GetRelativePath(root, f)));
+            return;
+        }
+
+        if (HasKnownFolder(root))
+        {
+            foreach (var d in Directory.GetDirectories(root))
+            {
+                var name = Path.GetFileName(d);
+                if (KnownFolders.Contains(name, StringComparer.OrdinalIgnoreCase))
+                {
+                    var canon = CanonicalFolder(name);
+                    foreach (var f in Directory.EnumerateFiles(d, "*", SearchOption.AllDirectories))
+                        AddFile(plan, f, Path.Combine(canon, Path.GetRelativePath(d, f)));
+                }
+                else
+                {
+                    plan.Warnings.Add($"Ignored unrecognised folder '{name}' in archive.");
+                }
+            }
+            foreach (var f in Directory.GetFiles(root))
+                ClassifyLooseFile(plan, f, Path.GetFileName(f));
+        }
+        else
+        {
+            // No layout given: dlls → Mods/Plugins/UserLibs by inspection, asset folders → Mods/, configs → UserData.
+            foreach (var f in Directory.GetFiles(root))
+                ClassifyLooseFile(plan, f, Path.GetFileName(f));
+            foreach (var d in Directory.GetDirectories(root))
+            {
+                var name = Path.GetFileName(d);
+                var dlls = Directory.GetFiles(d, "*.dll", SearchOption.AllDirectories);
+                bool hasMelon = dlls.Any(x => MelonInfoReader.Read(x).IsMelon);
+                if (hasMelon && !Directory.GetDirectories(d).Any())
+                {
+                    // e.g. "IL2CPP/" and "Mono/" variant folders – pick the one matching the game.
+                    var variantRuntime = name.Contains("mono", StringComparison.OrdinalIgnoreCase) ? GameRuntime.Mono
+                        : name.Contains("il2cpp", StringComparison.OrdinalIgnoreCase) ? GameRuntime.IL2CPP
+                        : GameRuntime.Unknown;
+                    if (variantRuntime != GameRuntime.Unknown && _game.Runtime != GameRuntime.Unknown && variantRuntime != _game.Runtime)
+                    {
+                        plan.Warnings.Add($"Skipped '{name}/' (built for {variantRuntime}, your game is {_game.Runtime}).");
+                        continue;
+                    }
+                    foreach (var f in Directory.GetFiles(d))
+                        ClassifyLooseFile(plan, f, Path.GetFileName(f));
+                    continue;
+                }
+                foreach (var f in Directory.EnumerateFiles(d, "*", SearchOption.AllDirectories))
+                {
+                    if (IsDocFile(f)) continue;
+                    AddFile(plan, f, Path.Combine("Mods", name, Path.GetRelativePath(d, f)));
+                }
+            }
+        }
+
+        if (plan.Files.Count(f => !f.Skipped) == 0)
+            plan.Warnings.Add("Nothing installable was found in this file.");
+
+        var mainDll = plan.Files.FirstOrDefault(f => f.TargetRelative.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) &&
+                                                     (f.TargetRelative.StartsWith("Mods") || f.TargetRelative.StartsWith("Plugins")));
+        if (mainDll != null)
+        {
+            var meta = MelonInfoReader.Read(mainDll.SourcePath);
+            if (meta.Name != null) plan.SuggestedName = meta.Name;
+            plan.SuggestedVersion = meta.Version;
+            if (meta.TargetRuntime is "IL2CPP" or "Mono" && _game.Runtime != GameRuntime.Unknown &&
+                !meta.TargetRuntime.Equals(_game.Runtime.ToString(), StringComparison.OrdinalIgnoreCase) &&
+                !IsLoaderManagedInPlan(plan, mainDll.TargetRelative))
+                plan.Warnings.Add($"'{Path.GetFileName(mainDll.TargetRelative)}' targets {meta.TargetRuntime} but your game is {_game.Runtime}. It probably won't load.");
+        }
+    }
+
+    /// <summary>Checks the archive plus what's already installed for a "both builds + loader plugin" layout.</summary>
+    private bool IsLoaderManagedInPlan(InstallPlan plan, string targetRel)
+    {
+        static string Folder(string rel) => rel.Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)[0];
+        var planned = plan.Files.Where(f => !f.Skipped).Select(f => f.TargetRelative).ToList();
+        IEnumerable<string> Existing(string dir) =>
+            Directory.Exists(dir) ? Directory.EnumerateFiles(dir).Select(Path.GetFileName).OfType<string>() : Array.Empty<string>();
+
+        var plugins = planned.Where(p => Folder(p).Equals("Plugins", StringComparison.OrdinalIgnoreCase)).Select(Path.GetFileName).OfType<string>()
+            .Concat(Existing(_game.PluginsPath));
+        var folder = Folder(targetRel);
+        var siblings = planned.Where(p => Folder(p).Equals(folder, StringComparison.OrdinalIgnoreCase) &&
+                                          !p.Equals(targetRel, StringComparison.OrdinalIgnoreCase))
+            .Select(Path.GetFileName).OfType<string>()
+            .Concat(Existing(GameFolders.Resolve(_game.RootPath, folder)));
+        return ModScanner.IsLoaderManagedVariant(Path.GetFileName(targetRel), plugins, siblings, _game.Runtime);
+    }
+
+    private void ClassifyLooseFile(InstallPlan plan, string file, string name)
+    {
+        if (IsDocFile(file)) return;
+        var ext = Path.GetExtension(file).ToLowerInvariant();
+        if (ext == ".dll")
+        {
+            var meta = MelonInfoReader.Read(file);
+            string folder = !meta.IsDotNetAssembly ? "UserLibs" // native helper
+                : meta.IsMelon ? (meta.IsPlugin ? "Plugins" : "Mods")
+                : "UserLibs";
+            AddFile(plan, file, Path.Combine(folder, name));
+        }
+        else if (ConfigService.IsConfigExtension(file))
+            AddFile(plan, file, Path.Combine("UserData", name));
+        else
+            AddFile(plan, file, Path.Combine("Mods", name));
+    }
+
+    private static string NormalizeRel(string rel)
+    {
+        var parts = rel.Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        if (parts.Length > 1 && KnownFolders.Contains(parts[0], StringComparer.OrdinalIgnoreCase))
+            parts[0] = CanonicalFolder(parts[0]);
+        return Path.Combine(parts);
+    }
+
+    private void AddFile(InstallPlan plan, string source, string targetRel)
+    {
+        targetRel = NormalizeRel(targetRel);
+        var target = ResolveTarget(targetRel);
+        bool exists = File.Exists(target);
+        bool isUserConfig = targetRel.StartsWith("UserData", StringComparison.OrdinalIgnoreCase) && exists;
+        if (isUserConfig)
+        {
+            plan.Files.Add(new PlannedFile(source, targetRel, true, true, "Keeping your existing config"));
+            return;
+        }
+        // Remove a stale ".disabled" copy of the same dll; otherwise both would be listed.
+        if (targetRel.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) && File.Exists(target + GameConstants.DisabledSuffix))
+            plan.Removals.Add(targetRel + GameConstants.DisabledSuffix);
+
+        if (plan.Files.Any(p => string.Equals(p.TargetRelative, targetRel, StringComparison.OrdinalIgnoreCase)))
+        {
+            plan.Warnings.Add($"Duplicate file '{targetRel}' in archive; using the first one.");
+            return;
+        }
+        plan.Files.Add(new PlannedFile(source, targetRel, exists, false));
+    }
+
+    /// <summary>Maps a canonical relative path ("Mods/x.dll") onto the real (case-preserving) folder.</summary>
+    private string ResolveTarget(string rel)
+    {
+        var parts = rel.Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        if (parts.Length > 1 && KnownFolders.Contains(parts[0], StringComparer.OrdinalIgnoreCase))
+            return Path.Combine(new[] { GameFolders.Resolve(_game.RootPath, parts[0]) }.Concat(parts.Skip(1)).ToArray());
+        var full = Path.GetFullPath(Path.Combine(_game.RootPath, rel));
+        return full;
+    }
+
+    /// <summary>Copies planned files into the game and records them for uninstall.</summary>
+    public InstallRecord Execute(InstallPlan plan, string? name = null, int? nexusModId = null, int? nexusFileId = null, string? sourceArchive = null)
+    {
+        var rootFull = Path.GetFullPath(_game.RootPath).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+        var record = new InstallRecord
+        {
+            Name = name ?? plan.SuggestedName,
+            Version = plan.SuggestedVersion,
+            NexusModId = nexusModId,
+            NexusFileId = nexusFileId,
+            SourceArchive = sourceArchive,
+        };
+
+        // Replace an earlier install of the same Nexus mod / name so uninstall stays accurate.
+        var previous = _registry.Records.FirstOrDefault(r =>
+            (nexusModId != null && r.NexusModId == nexusModId) ||
+            (string.Equals(r.Name, record.Name, StringComparison.OrdinalIgnoreCase) &&
+             (nexusModId == null || r.NexusModId == null || r.NexusModId == nexusModId)));
+
+        foreach (var rem in plan.Removals)
+        {
+            var p = ResolveTarget(rem);
+            if (File.Exists(p)) File.Delete(p);
+        }
+
+        foreach (var f in plan.Files.Where(f => !f.Skipped))
+        {
+            var target = Path.GetFullPath(ResolveTarget(f.TargetRelative));
+            if (!target.StartsWith(rootFull, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException($"Refusing to write outside the game folder: {f.TargetRelative}");
+            Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+            File.Copy(f.SourcePath, target, overwrite: true);
+            record.Files.Add(Path.GetRelativePath(_game.RootPath, target));
+        }
+
+        if (previous != null)
+        {
+            // Delete files from the old version that the new version no longer ships.
+            // Files the plan skipped (existing user configs) are still "shipped": keep them and keep tracking them.
+            var keep = new HashSet<string>(record.Files, StringComparer.OrdinalIgnoreCase);
+            foreach (var f in plan.Files.Where(f => f.Skipped))
+            {
+                var rel = Path.GetRelativePath(_game.RootPath, Path.GetFullPath(ResolveTarget(f.TargetRelative)));
+                if (previous.Files.Contains(rel, StringComparer.OrdinalIgnoreCase) && keep.Add(rel))
+                    record.Files.Add(rel);
+            }
+            foreach (var old in previous.Files.Where(o => !keep.Contains(o) && !IsOwnedByOther(o, previous)))
+                TryDeleteGameFile(old);
+            _registry.Records.Remove(previous);
+        }
+        _registry.Records.Add(record);
+        _registry.Save();
+        Cleanup(plan);
+        return record;
+    }
+
+    /// <summary>Adds files written after the install (e.g. its icon) so uninstalling removes them too.</summary>
+    public void Track(InstallRecord record, IReadOnlyCollection<string> relativePaths)
+    {
+        if (relativePaths.Count == 0) return;
+        record.Files.AddRange(relativePaths.Except(record.Files, StringComparer.OrdinalIgnoreCase));
+        _registry.Save();
+    }
+
+    public static void Cleanup(InstallPlan plan)
+    {
+        try { if (Directory.Exists(plan.StagingDir)) Directory.Delete(plan.StagingDir, true); } catch { }
+    }
+
+    /// <summary>Removes every file an install wrote (including disabled variants).</summary>
+    public int Uninstall(InstallRecord record)
+    {
+        int n = 0;
+        foreach (var rel in record.Files)
+        {
+            // A shared file (e.g. a common UserLibs dependency) stays while another install still uses it.
+            if (IsOwnedByOther(rel, record)) continue;
+            if (TryDeleteGameFile(rel)) n++;
+        }
+        _registry.Records.Remove(record);
+        _registry.Save();
+        return n;
+    }
+
+    private bool IsOwnedByOther(string rel, InstallRecord self) =>
+        _registry.Records.Any(r => !ReferenceEquals(r, self) &&
+                                   r.Files.Any(f => string.Equals(f, rel, StringComparison.OrdinalIgnoreCase)));
+
+    private bool TryDeleteGameFile(string rel)
+    {
+        var rootFull = Path.GetFullPath(_game.RootPath).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+        var full = Path.GetFullPath(Path.Combine(_game.RootPath, rel));
+        if (!full.StartsWith(rootFull, StringComparison.OrdinalIgnoreCase)) return false;
+        bool deleted = false;
+        foreach (var candidate in new[] { full, full + GameConstants.DisabledSuffix })
+        {
+            if (!File.Exists(candidate)) continue;
+            try { File.Delete(candidate); deleted = true; } catch (IOException) { } catch (UnauthorizedAccessException) { }
+        }
+        // prune empty folders up to (not including) the known top-level folder
+        var dir = Path.GetDirectoryName(full);
+        while (dir != null && dir.Length > rootFull.Length &&
+               !KnownFolders.Any(k => string.Equals(Path.GetFullPath(GameFolders.Resolve(_game.RootPath, k)), dir, StringComparison.OrdinalIgnoreCase)))
+        {
+            try
+            {
+                if (Directory.Exists(dir) && !Directory.EnumerateFileSystemEntries(dir).Any()) Directory.Delete(dir);
+                else break;
+            }
+            catch { break; }
+            dir = Path.GetDirectoryName(dir);
+        }
+        return deleted;
+    }
+
+    public IReadOnlyList<InstallRecord> Records => _registry.Records;
+
+    /// <summary>Finds the install record that owns a given file (e.g. a mod dll).</summary>
+    public InstallRecord? FindOwner(string fullPath)
+    {
+        var rel = Path.GetRelativePath(_game.RootPath, ModScanner.IsDisabledName(fullPath)
+            ? fullPath[..^GameConstants.DisabledSuffix.Length] : fullPath);
+        return _registry.Records.FirstOrDefault(r => r.Files.Any(f => string.Equals(f, rel, StringComparison.OrdinalIgnoreCase)));
+    }
+}
+
+/// <summary>Persists install records per game folder under %AppData%\S1MM\installs.</summary>
+public sealed class InstallRegistry
+{
+    private readonly string _path;
+    public List<InstallRecord> Records { get; private set; } = new();
+
+    public InstallRegistry(string path)
+    {
+        _path = path;
+        Load();
+    }
+
+    public static InstallRegistry ForGame(GameInstall game, string? appDataDir = null)
+    {
+        var baseDir = appDataDir ?? AppPaths.DataDir;
+        var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(game.RootPath.ToLowerInvariant())))[..16];
+        return new InstallRegistry(Path.Combine(baseDir, "installs", hash + ".json"));
+    }
+
+    private void Load()
+    {
+        try
+        {
+            if (File.Exists(_path))
+                Records = JsonSerializer.Deserialize<List<InstallRecord>>(File.ReadAllText(_path)) ?? new();
+        }
+        catch (JsonException) { Records = new(); }
+        catch (IOException) { Records = new(); }
+        catch (UnauthorizedAccessException) { Records = new(); }
+    }
+
+    public void Save()
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(_path)!);
+        var tmp = _path + ".tmp";
+        File.WriteAllText(tmp, JsonSerializer.Serialize(Records, new JsonSerializerOptions { WriteIndented = true }));
+        File.Move(tmp, _path, overwrite: true);
+    }
+}
+
+public static class AppPaths
+{
+    /// <summary>%AppData%\S1MM, or the S1MM_DATA_DIR environment variable (handy for testing a fresh profile).</summary>
+    public static string DataDir { get; set; } =
+        Environment.GetEnvironmentVariable("S1MM_DATA_DIR") is { Length: > 0 } custom
+            ? custom
+            : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "S1MM");
+    public static string DownloadsDir => Path.Combine(DataDir, "downloads");
+    public static string SettingsFile => Path.Combine(DataDir, "settings.json");
+    public static string WebViewDataDir => Path.Combine(DataDir, "webview");
+    public static string LogFile => Path.Combine(DataDir, "s1mm.log");
+}

@@ -1,0 +1,24 @@
+<Window x:Class="S1MM.App.CrashDialog"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Schedule I crashed" Width="680" Height="640" MinWidth="520" MinHeight="480"
+        Style="{StaticResource DarkWindow}" WindowStartupLocation="CenterOwner" ShowInTaskbar="False"
+        Icon="pack://application:,,,/Assets/s1mm.ico">
+    <DockPanel Margin="16">
+        <StackPanel DockPanel.Dock="Bottom">
+            <CheckBox x:Name="StopCheckingBox" Content="Stop checking for game crashes (you can turn it back on in Settings)" Margin="0,10,0,0" />
+            <TextBlock Foreground="{StaticResource Warn}" TextWrapping="Wrap" Margin="0,10,0,0"
+                       Text="Reports are public on GitHub and you need a GitHub account. Your browser opens with this filled in; press Submit there to send it. Nothing is sent without that." />
+            <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,12,0,0">
+                <Button Content="Close" IsCancel="True" />
+                <Button Content="Open on GitHub" Style="{StaticResource AccentButton}" IsDefault="True" Click="Send_Click" Margin="0" />
+            </StackPanel>
+        </StackPanel>
+        <TextBlock x:Name="SummaryText" DockPanel.Dock="Top" TextWrapping="Wrap" FontSize="14" FontWeight="SemiBold" />
+        <TextBlock DockPanel.Dock="Top" Text="How to fix it" FontSize="15" FontWeight="SemiBold" Margin="0,14,0,4" />
+        <TextBlock x:Name="FixText" DockPanel.Dock="Top" TextWrapping="Wrap" />
+        <TextBlock DockPanel.Dock="Top" Text="This is what will be sent:" Foreground="{StaticResource FgDim}" Margin="0,14,0,4" />
+        <TextBox x:Name="PreviewBox" IsReadOnly="True" TextWrapping="Wrap" VerticalContentAlignment="Top"
+                 VerticalScrollBarVisibility="Auto" FontFamily="Consolas" FontSize="12" />
+    </DockPanel>
+</Window>

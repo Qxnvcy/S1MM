@@ -1,0 +1,50 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net9.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <UseWPF>true</UseWPF>
+    <AssemblyName>S1ModManager</AssemblyName>
+    <RootNamespace>S1MM.App</RootNamespace>
+    <Product>Schedule I Mod Manager</Product>
+    <AssemblyTitle>Schedule I Mod Manager</AssemblyTitle>
+    <Description>Mod manager for Schedule I (MelonLoader mods, configs, Nexus Mods browser)</Description>
+    <Authors>Qxnvcy</Authors>
+    <Company>Qxnvcy</Company>
+    <Copyright>Qxnvcy</Copyright>
+    <PublishReferencesDocumentationFiles>false</PublishReferencesDocumentationFiles>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon>Assets\s1mm.ico</ApplicationIcon>
+  </PropertyGroup>
+
+  <!-- dotnet publish -c Release -r win-x64  => single self-contained exe -->
+  <PropertyGroup Condition="'$(RuntimeIdentifier)' != ''">
+    <SelfContained>true</SelfContained>
+    <PublishSingleFile>true</PublishSingleFile>
+    <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
+    <!-- Compression makes the exe look "packed", a common antivirus false-positive trigger. -->
+    <EnableCompressionInSingleFile>false</EnableCompressionInSingleFile>
+    <DebugType>embedded</DebugType>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\S1MM.Core\S1MM.Core.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- Window/taskbar icon (the exe icon comes from ApplicationIcon). Regenerate with tools/IconMaker. -->
+    <Resource Include="Assets\s1mm.ico" />
+    <!-- Mod list icons: same picture lookup, initials and colours as the in-game menu. -->
+    <Resource Include="..\S1MM.InGame\Assets\menu-128.png" Link="Assets\menu-128.png" />
+    <Compile Include="..\S1MM.InGame\ModCatalog.cs" Link="ModCatalog.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.4370.26" />
+  </ItemGroup>
+
+</Project>
+
+
