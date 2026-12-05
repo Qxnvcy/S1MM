@@ -1,6 +1,7 @@
 using System.Collections.ObjectModel;
 using System.IO;
 using System.Windows;
+using Microsoft.Win32;
 using S1MM.Core;
 
 namespace S1MM.App;
@@ -283,5 +284,108 @@ public partial class MainWindow
     {
         Directory.CreateDirectory(SaveFolders.BackupsDir);
         OpenPath(SaveFolders.BackupsDir);
+    }
+
+    // ------------------------------------------------------------------------------------
+    // Mod packs (MainWindow.ModPack.cs): a profile goes out as one, and one comes back in as a profile
+    // ------------------------------------------------------------------------------------
+
+    /// <summary>Exports the active profile's mods (the ones that are on) and their configs as a mod pack.</summary>
+    private async void ExportProfile_Click(object sender, RoutedEventArgs e)
+    {
+        if (!RequireGame() || _profiles?.Active is not { } active || _installer == null) return;
+        if (ProfilesGrid.SelectedItem is ProfileRow { Profile: var selected } && selected != active)
+        {
+            // Its mods are off on disk while another profile is active, so they'd go into the pack turned off.
+            MessageBox.Show(this, $"A mod pack holds the mods that are on now. Switch to \"{selected.Name}\" first, then export it.",
+                Title, MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+        var game = _game!;
+        var installer = _installer;
+        try
+        {
+            var manifest = await Task.Run(() => ProfilePacks.Build(game, installer.Records.ToList()));
+            if (manifest.Mods.Count == 0)
+            {
+                MessageBox.Show(this, $"No mods are on in \"{active.Name}\", so there's nothing to export.", Title,
+                    MessageBoxButton.OK, MessageBoxImage.Information);
+                return;
+            }
+            var dlg = new SaveFileDialog
+            {
+                Title = $"Export \"{active.Name}\" as a mod pack",
+                Filter = "Mod pack (*.zip)|*.zip",
+                FileName = $"{FileNames.Safe(active.Name)} mod pack.zip",
+                DefaultExt = ".zip",
+                OverwritePrompt = true,
+            };
+            if (dlg.ShowDialog(this) != true) return;
+            SetStatus($"Exporting \"{active.Name}\"…");
+            var (mods, files) = await Task.Run(() => ModPack.Export(game, manifest, dlg.FileName));
+            SetStatus($"Exported \"{active.Name}\": {mods} mod(s), {files} file(s) in {Path.GetFileName(dlg.FileName)}.");
+        }
+        catch (Exception ex)
+        {
+            Log.Error($"Exporting profile '{active.Name}' as a mod pack failed", ex);
+            MessageBox.Show(this, $"Couldn't export \"{active.Name}\": {ex.Message}", Title, MessageBoxButton.OK, MessageBoxImage.Error);
+            SetStatus("Export failed.");
+        }
+    }
+
+    /// <summary>Installs a mod pack and makes a profile that turns its mods on. The profile you're on keeps the mods it had on.</summary>
+    private async void ProfileFromPack_Click(object sender, RoutedEventArgs e)
+    {
+        if (!RequireGame() || _profiles == null || !EnsureSteamCloudOff()) return;
+        var open = new OpenFileDialog { Title = "Make a profile from a mod pack", Filter = "Mod pack (*.zip)|*.zip" };
+        if (open.ShowDialog(this) != true) return;
+        var zip = open.FileName;
+        if (ModPack.ReadManifest(zip) is not { } manifest)
+        {
+            MessageBox.Show(this, $"{Path.GetFileName(zip)} isn't a mod pack. Mod packs are made with Export profile or Export mod pack.",
+                Title, MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+        var name = TextPromptDialog.Ask(this, "New profile from a mod pack",
+            "Name the new profile. It starts with the pack's mods on and no saves.", _profiles.UniqueName(Path.GetFileNameWithoutExtension(zip)));
+        if (name == null) return;
+        if (BusyReason() is { } busy)
+        {
+            MessageBox.Show(this, $"The mod pack can't be installed right now because {busy}.", Title, MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+
+        var game = _game!;
+        var before = ProfileMods.ReadEnabled(game);
+        if (await ImportPackAsync(zip, manifest) is not { } imported) return;
+
+        Profile? created = null;
+        Exception? failure = null;
+        await _installLock.WaitAsync();
+        try
+        {
+            // The pack's mods went in turned on; the profile you're on goes back to the mods it had on.
+            created = ProfilePacks.MakeProfile(_profiles, game, before, manifest, name);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            Log.Error("Making a profile from a mod pack failed", ex);
+            failure = ex;
+        }
+        finally
+        {
+            _installLock.Release();
+        }
+        RefreshAll();
+        if (created == null)
+        {
+            MessageBox.Show(this, $"The pack's mods were installed, but making the profile didn't finish: {failure?.Message}", Title,
+                MessageBoxButton.OK, MessageBoxImage.Error);
+            return;
+        }
+        SetStatus($"{imported} Made the profile \"{created.Name}\".");
+        if (MessageBox.Show(this, $"Made the profile \"{created.Name}\" with the pack's mods.\n\nSwitch to it now?", Title,
+                MessageBoxButton.YesNo, MessageBoxImage.Question) == MessageBoxResult.Yes)
+            await SwitchToAsync(created);
     }
 }

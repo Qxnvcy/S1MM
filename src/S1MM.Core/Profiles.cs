@@ -371,6 +371,6 @@ public static class ProfileMods
         return new ApplyResult(on, off, missing);
     }
 
-    private static string KeyOf(GameInstall game, ModInfo mod) =>
+    internal static string KeyOf(GameInstall game, ModInfo mod) =>
         Path.GetRelativePath(game.RootPath, Path.Combine(Path.GetDirectoryName(mod.FilePath)!, mod.BaseFileName));
 }
