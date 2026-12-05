@@ -98,6 +98,7 @@ public partial class MainWindow : Window
     public void FinishStartup()
     {
         _startupDone = true;
+        ShowProfileRecoveryMessage();
         WarnIfMelonLoaderMissing();
         // Command-line and forwarded arguments arrive before the game is known.
         var pending = _pendingArgs.ToList();
@@ -165,16 +166,10 @@ public partial class MainWindow : Window
         _launchRequestedAt = null;
         if (!_settings.CloseWhenGameStarts) return;
 
-        bool modal = IsModalUiOpen();
         // A config grid cell still being edited only marks the config dirty once committed; commit it now so
         // Window_Closing doesn't pop a "Save changes?" prompt (or we close over unsaved edits).
-        if (!modal) CommitPendingCellEdit();
-        string? reason =
-            _downloads.Any(d => d.CanCancel || d.State == DownloadState.Installing) || _installLock.CurrentCount == 0
-                ? "a download or install is still running"
-                : modal ? "a dialog is open"
-                : _configDirty ? "you have unsaved config changes"
-                : null;
+        if (!IsModalUiOpen()) CommitPendingCellEdit();
+        string? reason = BusyReason();
         if (reason != null)
         {
             SetStatus($"Schedule I started. The mod manager stayed open because {reason}.");
@@ -183,6 +178,14 @@ public partial class MainWindow : Window
         Log.Info("Schedule I started; closing the mod manager.");
         Close();
     }
+
+    /// <summary>Why the mod manager shouldn't close or start something big right now, or null when it's free.</summary>
+    private string? BusyReason() =>
+        _downloads.Any(d => d.CanCancel || d.State == DownloadState.Installing) || _installLock.CurrentCount == 0
+            ? "a download or install is still running"
+            : IsModalUiOpen() ? "a dialog is open"
+            : _configDirty ? "you have unsaved config changes"
+            : null;
 
     // ====================================================================================
     // Game detection & refresh
@@ -216,6 +219,7 @@ public partial class MainWindow : Window
         SaveSettings();
         _registry = InstallRegistry.ForGame(game);
         _installer = new ModInstaller(game, _registry);
+        LoadProfiles(game);
         UpdateGameStatus();
         RefreshAll();
         UpdateSettingsUi();
@@ -231,7 +235,8 @@ public partial class MainWindow : Window
                 ? "⚠ MelonLoader files found but version.dll is missing — mods won't load"
                 : "⚠ MelonLoader not installed — mods won't load";
         string branch = _game.SteamBranch != null ? $" · branch: {_game.SteamBranch}" : "";
-        GameStatusText.Text = $"{_game.RootPath}  ·  {_game.Runtime}{branch}  ·  {ml}";
+        string profile = _profiles?.Active is { } active ? $"Profile: {active.Name}  ·  " : "";
+        GameStatusText.Text = $"{profile}{_game.RootPath}  ·  {_game.Runtime}{branch}  ·  {ml}";
     }
 
     private void RefreshAll()
@@ -264,6 +269,7 @@ public partial class MainWindow : Window
         ApplyModFilter();
         ApplyConfigFilter();
         int enabled = mods.Count(m => m.Enabled);
+        RefreshProfiles(enabled);
         SetStatus($"{mods.Count} mod file(s) ({enabled} enabled), {_configs.Count} config file(s).");
         if (!_iconsBackfilled && _nexus.HasKey)
         {
