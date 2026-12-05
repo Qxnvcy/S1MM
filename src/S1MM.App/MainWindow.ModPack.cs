@@ -64,7 +64,8 @@ public partial class MainWindow
         await ImportPackAsync(dlg.FileName, manifest);
     }
 
-    private async Task ImportPackAsync(string zipPath, ModPackManifest manifest)
+    /// <summary>Installs a mod pack. Returns what the status bar says afterwards, or null when it was cancelled or failed.</summary>
+    private async Task<string?> ImportPackAsync(string zipPath, ModPackManifest manifest)
     {
         await _installLock.WaitAsync();
         string? packDir = null;
@@ -81,7 +82,7 @@ public partial class MainWindow
             if (already == 0)
             {
                 if (MessageBox.Show(this, $"Install the {total} mod(s) in {Path.GetFileName(zipPath)}?", Title,
-                        MessageBoxButton.OKCancel, MessageBoxImage.Question) != MessageBoxResult.OK) return;
+                        MessageBoxButton.OKCancel, MessageBoxImage.Question) != MessageBoxResult.OK) return null;
             }
             else
             {
@@ -91,10 +92,10 @@ public partial class MainWindow
                     "No: only add the mods you don't have yet.\n\n" +
                     "Your existing config files are always kept.",
                     Title, MessageBoxButton.YesNoCancel, MessageBoxImage.Question);
-                if (answer == MessageBoxResult.Cancel) return;
+                if (answer == MessageBoxResult.Cancel) return null;
                 replace = answer == MessageBoxResult.Yes;
             }
-            if (!EnsureGameNotRunning("importing")) return;
+            if (!EnsureGameNotRunning("importing")) return null;
 
             SetStatus($"Reading {Path.GetFileName(zipPath)}…");
             packDir = await Task.Run(() => ModPack.Extract(zipPath));
@@ -132,12 +133,14 @@ public partial class MainWindow
             SetStatus(msg + ".");
             if (!_game!.MelonLoaderInstalled && done > 0)
                 SetStatus(msg + ". Note: MelonLoader isn't installed, so mods won't load until it is.");
+            return msg + ".";
         }
         catch (Exception ex)
         {
             Log.Error($"Importing {zipPath} failed", ex);
             MessageBox.Show(this, $"Could not import the mod pack:\n\n{ex.Message}", Title, MessageBoxButton.OK, MessageBoxImage.Error);
             SetStatus("Import failed.");
+            return null;
         }
         finally
         {
