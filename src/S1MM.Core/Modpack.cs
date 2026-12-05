@@ -1,4 +1,5 @@
 using System.IO.Compression;
+using System.Security.Cryptography;
 using System.Text.Json;
 
 namespace S1MM.Core;
@@ -43,6 +44,19 @@ public static class ModpackFile
     internal static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = true };
 
     public static bool IsModpack(string path) => string.Equals(Path.GetExtension(path), Extension, StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// A pack path the importer may write: relative, no "." or ".." parts, no characters Windows rejects,
+    /// and inside one of <see cref="AllowedRoots"/>. A folder may be just the root ("Mods/").
+    /// </summary>
+    internal static bool IsSafePath(string packPath, bool isFolder = false)
+    {
+        var parts = (isFolder ? packPath.TrimEnd('/', '\\') : packPath).Split('/', '\\');
+        if (parts.Length < (isFolder ? 1 : 2)) return false;
+        if (!AllowedRoots.Contains(parts[0], StringComparer.OrdinalIgnoreCase)) return false;
+        var invalid = Path.GetInvalidFileNameChars();
+        return parts.All(p => p.Length > 0 && p != "." && p != ".." && p.IndexOfAny(invalid) < 0);
+    }
     public static string ToPackPath(string gameRelative) => gameRelative.Replace('\\', '/');
     public static string ToGameRelative(string packPath) => packPath.Replace('/', Path.DirectorySeparatorChar);
 
@@ -168,4 +182,192 @@ public static class ModpackExporter
 
     private static string KeyOf(GameInstall game, ModInfo mod) =>
         Path.GetRelativePath(game.RootPath, Path.Combine(Path.GetDirectoryName(mod.FilePath)!, mod.BaseFileName));
+}
+
+public enum PackModStatus { New, Identical, Different }
+
+/// <summary>One mod of a pack being imported, compared with what the game already has.</summary>
+public sealed class PackModPreview
+{
+    public required ModpackMod Mod { get; init; }
+    public PackModStatus Status { get; init; }
+    /// <summary>The game's copy of the main file (may be the ".disabled" one), when there is one.</summary>
+    public string? InstalledPath { get; init; }
+    public string? InstalledVersion { get; init; }
+    /// <summary>Untick to keep your own version of a mod.</summary>
+    public bool Install { get; set; } = true;
+}
+
+/// <summary>A pack that has been checked and unpacked, ready to show to the user and install.</summary>
+public sealed class ModpackPreview
+{
+    public required ModpackManifest Manifest { get; init; }
+    public required string PackPath { get; init; }
+    public required string ExtractedDir { get; init; }
+    public List<PackModPreview> Mods { get; } = new();
+    public List<string> Warnings { get; } = new();
+    /// <summary>Game-relative paths of the pack's configs that you already have.</summary>
+    public List<string> ExistingConfigs { get; } = new();
+}
+
+/// <summary>Checks a .s1pack, shows what it would change, and installs its mods through <see cref="ModInstaller"/>.</summary>
+public sealed class ModpackImporter
+{
+    private static readonly JsonSerializerOptions ReadOptions = new() { PropertyNameCaseInsensitive = true };
+
+    private readonly GameInstall _game;
+    private readonly ModInstaller _installer;
+
+    public ModpackImporter(GameInstall game, ModInstaller installer)
+    {
+        _game = game;
+        _installer = installer;
+    }
+
+    /// <summary>Checks the pack and unpacks it to a temporary folder. Throws <see cref="InvalidDataException"/> with a message for the user.</summary>
+    public ModpackPreview Read(string packPath)
+    {
+        var manifest = ReadAndCheck(packPath);
+        var dir = Path.Combine(Path.GetTempPath(), "S1MM", "packs", Guid.NewGuid().ToString("N"));
+        var preview = new ModpackPreview { Manifest = manifest, PackPath = packPath, ExtractedDir = dir };
+        try
+        {
+            Directory.CreateDirectory(dir);
+            ModInstaller.ExtractArchive(packPath, dir);
+
+            foreach (var mod in manifest.Mods)
+            {
+                var installed = ModpackFile.SourceOf(_game, ModpackFile.ToGameRelative(mod.MainFile));
+                var status = installed == null ? PackModStatus.New
+                    : SameBytes(installed, Path.Combine(dir, ModpackFile.ToGameRelative(mod.MainFile))) ? PackModStatus.Identical
+                    : PackModStatus.Different;
+                preview.Mods.Add(new PackModPreview
+                {
+                    Mod = mod,
+                    Status = status,
+                    InstalledPath = installed,
+                    InstalledVersion = installed == null ? null : MelonInfoReader.Read(installed).Version,
+                });
+            }
+
+            preview.ExistingConfigs.AddRange(manifest.Mods.SelectMany(m => m.Files)
+                .Where(f => f.StartsWith("UserData/", StringComparison.OrdinalIgnoreCase))
+                .Select(ModpackFile.ToGameRelative)
+                .Where(f => File.Exists(Path.Combine(_game.RootPath, f)))
+                .Distinct(StringComparer.OrdinalIgnoreCase));
+
+            if (manifest.GameRuntime != null && _game.Runtime != GameRuntime.Unknown &&
+                !manifest.GameRuntime.Equals(_game.Runtime.ToString(), StringComparison.OrdinalIgnoreCase))
+                preview.Warnings.Add($"This pack was made for the {manifest.GameRuntime} version of the game, but yours is {_game.Runtime}. Its mods may not load.");
+            if (!_game.MelonLoaderInstalled)
+                preview.Warnings.Add("MelonLoader isn't installed, so these mods won't load until you install it.");
+            else if (manifest.MelonLoaderVersion != null && _game.MelonLoaderVersion != null &&
+                     !manifest.MelonLoaderVersion.Equals(_game.MelonLoaderVersion, StringComparison.OrdinalIgnoreCase))
+                preview.Warnings.Add($"This pack was made with MelonLoader {manifest.MelonLoaderVersion}, and you have {_game.MelonLoaderVersion}.");
+            return preview;
+        }
+        catch
+        {
+            Cleanup(preview);
+            throw;
+        }
+    }
+
+    /// <summary>Installs every mod whose <see cref="PackModPreview.Install"/> is ticked, one install record each.</summary>
+    public IReadOnlyList<InstallRecord> Install(ModpackPreview preview, bool overwriteConfigs)
+    {
+        var records = new List<InstallRecord>();
+        foreach (var item in preview.Mods.Where(m => m.Install))
+        {
+            var staging = Path.Combine(Path.GetTempPath(), "S1MM", "staging", Guid.NewGuid().ToString("N"));
+            InstallPlan? plan = null;
+            try
+            {
+                foreach (var file in item.Mod.Files.Distinct(StringComparer.OrdinalIgnoreCase))
+                {
+                    var rel = ModpackFile.ToGameRelative(file);
+                    var dest = Path.Combine(staging, rel);
+                    Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
+                    File.Copy(Path.Combine(preview.ExtractedDir, rel), dest);
+                }
+                plan = _installer.PlanFolder(staging, overwriteConfigs);
+                // Read checked the pack; check what the installer made of it too.
+                var outside = plan.Files.Where(f => !f.Skipped).FirstOrDefault(f => !ModpackFile.IsSafePath(f.TargetRelative));
+                if (outside != null) throw new InvalidDataException($"This modpack can't be installed safely: {outside.TargetRelative}");
+                plan.SuggestedVersion = item.Mod.Version;
+                records.Add(_installer.Execute(plan, item.Mod.Name, item.Mod.NexusModId, null, preview.PackPath));
+            }
+            finally
+            {
+                if (plan != null) ModInstaller.Cleanup(plan);
+                else try { Directory.Delete(staging, true); } catch { /* best effort */ }
+            }
+        }
+        return records;
+    }
+
+    /// <summary>The pack's enabled files as a profile's list (game-relative paths).</summary>
+    public static List<string> ProfileEnabledMods(ModpackManifest m) => m.EnabledFiles.Select(ModpackFile.ToGameRelative).ToList();
+
+    public static void Cleanup(ModpackPreview preview)
+    {
+        try { if (Directory.Exists(preview.ExtractedDir)) Directory.Delete(preview.ExtractedDir, true); } catch { /* best effort */ }
+    }
+
+    /// <summary>Reads modpack.json and checks every name in the zip and the manifest before anything is unpacked.</summary>
+    private static ModpackManifest ReadAndCheck(string packPath)
+    {
+        using var zip = ZipFile.OpenRead(packPath);
+        var manifestEntry = zip.GetEntry(ModpackFile.ManifestName)
+                            ?? throw new InvalidDataException("This isn't a modpack: it has no modpack.json.");
+        ModpackManifest? manifest;
+        try
+        {
+            using var stream = manifestEntry.Open();
+            manifest = JsonSerializer.Deserialize<ModpackManifest>(stream, ReadOptions);
+        }
+        catch (JsonException)
+        {
+            throw new InvalidDataException("This modpack's modpack.json is damaged.");
+        }
+        if (manifest == null) throw new InvalidDataException("This modpack's modpack.json is empty.");
+        if (manifest.Format > 1)
+            throw new InvalidDataException("This modpack was made by a newer version of the mod manager. Update the mod manager and try again.");
+        if (manifest.Format < 1) throw new InvalidDataException("This modpack's format isn't one this mod manager understands.");
+        manifest.Mods ??= new();
+        manifest.EnabledFiles ??= new();
+
+        var entries = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var entry in zip.Entries)
+        {
+            if (entry.FullName == ModpackFile.ManifestName) continue;
+            bool isFolder = entry.FullName.EndsWith('/') || entry.FullName.EndsWith('\\');
+            if (!ModpackFile.IsSafePath(entry.FullName, isFolder)) throw Unsafe(entry.FullName);
+            if (!isFolder) entries.Add(entry.FullName.Replace('\\', '/'));
+        }
+
+        foreach (var mod in manifest.Mods)
+        {
+            mod.Files ??= new();
+            if (string.IsNullOrEmpty(mod.MainFile)) throw new InvalidDataException($"The mod \"{mod.Name}\" in this modpack has no main file.");
+            foreach (var file in mod.Files.Append(mod.MainFile))
+            {
+                if (!ModpackFile.IsSafePath(file)) throw Unsafe(file);
+                if (!entries.Contains(file)) throw new InvalidDataException($"This modpack is incomplete: {file} is missing.");
+            }
+            if (!mod.Files.Contains(mod.MainFile, StringComparer.OrdinalIgnoreCase)) mod.Files.Insert(0, mod.MainFile);
+        }
+        foreach (var file in manifest.EnabledFiles)
+            if (!ModpackFile.IsSafePath(file)) throw Unsafe(file);
+        return manifest;
+    }
+
+    private static InvalidDataException Unsafe(string path) => new($"This modpack can't be installed safely: {path}");
+
+    private static bool SameBytes(string a, string b)
+    {
+        using var sa = File.OpenRead(a);
+        using var sb = File.OpenRead(b);
+        return sa.Length == sb.Length && SHA256.HashData(sa).AsSpan().SequenceEqual(SHA256.HashData(sb));
+    }
 }
