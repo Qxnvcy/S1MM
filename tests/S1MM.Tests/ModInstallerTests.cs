@@ -51,6 +51,70 @@ public class ModInstallerTests : IDisposable
 
     private static IEnumerable<string> Targets(InstallPlan p) => p.Files.Where(f => !f.Skipped).Select(f => f.TargetRelative).OrderBy(x => x, StringComparer.Ordinal);
 
+    /// <summary>A folder laid out like the game folder, as an unpacked modpack is.</summary>
+    private string PackFolder()
+    {
+        var dir = _tmp.Combine("pack");
+        TestAssemblies.EmitMod(Path.Combine(dir, "Mods", "Foo.dll"), "Foo");
+        _tmp.File(Path.Combine("pack", "UserData", "Foo.json"), "from pack");
+        return dir;
+    }
+
+    private InstallPlan PlanFolder(string folder, bool overwriteConfigs = false)
+    {
+        var plan = _installer.PlanFolder(folder, overwriteConfigs);
+        _plans.Add(plan);
+        return plan;
+    }
+
+    private void MyConfig()
+    {
+        Directory.CreateDirectory(G("UserData"));
+        File.WriteAllText(G("UserData", "Foo.json"), "mine");
+    }
+
+    [Fact]
+    public void PlanFolder_installs_a_game_layout_folder()
+    {
+        var folder = PackFolder();
+
+        var plan = PlanFolder(folder);
+        Assert.Equal(new[] { Rel("Mods", "Foo.dll"), Rel("UserData", "Foo.json") }, Targets(plan));
+        _installer.Execute(plan, "Pack");
+
+        Assert.True(File.Exists(G("Mods", "Foo.dll")));
+        Assert.Equal("from pack", File.ReadAllText(G("UserData", "Foo.json")));
+        Assert.False(Directory.Exists(folder));
+    }
+
+    [Fact]
+    public void PlanFolder_keeps_existing_configs_by_default()
+    {
+        MyConfig();
+
+        var plan = PlanFolder(PackFolder());
+        Assert.True(plan.Files.Single(f => f.TargetRelative == Rel("UserData", "Foo.json")).Skipped);
+        _installer.Execute(plan, "Pack");
+
+        Assert.Equal("mine", File.ReadAllText(G("UserData", "Foo.json")));
+        Assert.False(File.Exists(G("UserData", "Foo.json.bak")));
+    }
+
+    [Fact]
+    public void PlanFolder_can_replace_configs_and_keeps_a_bak()
+    {
+        MyConfig();
+
+        var plan = PlanFolder(PackFolder(), overwriteConfigs: true);
+        var config = plan.Files.Single(f => f.TargetRelative == Rel("UserData", "Foo.json"));
+        Assert.False(config.Skipped);
+        Assert.True(config.Overwrites);
+        _installer.Execute(plan, "Pack");
+
+        Assert.Equal("from pack", File.ReadAllText(G("UserData", "Foo.json")));
+        Assert.Equal("mine", File.ReadAllText(G("UserData", "Foo.json.bak")));
+    }
+
     [Fact]
     public void Archive_with_mods_and_userdata_folders()
     {
