@@ -23,6 +23,8 @@ public sealed class AppSettings
     public bool CheckForCrashes { get; set; } = true;
     /// <summary>Crashes up to this time were already shown; null until the first check, which only sets it.</summary>
     public DateTime? LastCrashHandledUtc { get; set; }
+    /// <summary>The user said Steam Cloud is off for Schedule I (it can undo the save swaps profiles make).</summary>
+    public bool SteamCloudNoticeAcknowledged { get; set; }
     public double WindowWidth { get; set; } = 1280;
     public double WindowHeight { get; set; } = 800;
 
