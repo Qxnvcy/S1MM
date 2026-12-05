@@ -7,6 +7,8 @@ public class ModpackImportTests : IDisposable
 {
     private static readonly byte[] FooDll = TestAssemblies.Bytes(p => TestAssemblies.Emit(p, "Foo", MelonKind.Mod, "Foo", "1.2.0"));
     private static readonly byte[] OtherDll = TestAssemblies.Bytes(p => TestAssemblies.Emit(p, "Foo", MelonKind.Mod, "Foo", "1.0.0"));
+    private static readonly byte[] LibDll = TestAssemblies.Bytes(p => TestAssemblies.Emit(p, "FooLib"));
+    private static readonly byte[] OtherLibDll = TestAssemblies.Bytes(p => TestAssemblies.Emit(p, "FooLib2"));
 
     private readonly TempDir _tmp = new();
     private readonly GameInstall _game;
@@ -40,6 +42,14 @@ public class ModpackImportTests : IDisposable
 
     private static ModpackMod Mod(string name, params string[] files) =>
         new() { Name = name, Version = "1.2.0", NexusModId = 123, MainFile = files[0], Files = files.ToList() };
+
+    /// <summary>A mod with no Nexus id, so the installer tells it apart from the pack's other mods by name.</summary>
+    private static ModpackMod Local(string name, params string[] files)
+    {
+        var mod = Mod(name, files);
+        mod.NexusModId = null;
+        return mod;
+    }
 
     private static ModpackManifest Manifest(params ModpackMod[] mods) =>
         new() { Name = "Friday", GameRuntime = "IL2CPP", Mods = mods.ToList(), EnabledFiles = mods.Select(m => m.MainFile).ToList() };
@@ -171,8 +181,67 @@ public class ModpackImportTests : IDisposable
         Assert.Equal("1.2.0", record.Version);
         Assert.Equal(123, record.NexusModId);
         Assert.Contains(Path.Combine("Mods", "Foo.dll"), record.Files);
-        Assert.Equal(FooDll, File.ReadAllBytes(G("Mods", "Foo.dll")));
-        Assert.False(File.Exists(G("Mods", "Foo.dll.disabled")));
+        // Foo was off in the profile you're on, so the pack's copy replaces it and stays off.
+        Assert.Equal(FooDll, File.ReadAllBytes(G("Mods", "Foo.dll.disabled")));
+        Assert.False(File.Exists(G("Mods", "Foo.dll")));
+    }
+
+    [Fact]
+    public void Install_leaves_the_mods_of_the_profile_you_are_on_as_they_were()
+    {
+        // You have Mine on and Old off. The pack has a newer Mine that needs a new library, Old, and a mod you don't have.
+        Put(OtherDll, "Mods", "Mine.dll");
+        Put(OtherDll, "Mods", "Old.dll.disabled");
+        var pack = Pack(Manifest(Local("Mine", "Mods/Mine.dll", "UserLibs/FooLib.dll"), Local("Old", "Mods/Old.dll"), Local("New", "Mods/New.dll")),
+            ("Mods/Mine.dll", FooDll), ("UserLibs/FooLib.dll", LibDll), ("Mods/Old.dll", FooDll), ("Mods/New.dll", FooDll));
+
+        _importer.Install(Read(pack), overwriteConfigs: false);
+
+        // Mine stays on, with the library it needs now.
+        Assert.Equal(FooDll, File.ReadAllBytes(G("Mods", "Mine.dll")));
+        Assert.Equal(LibDll, File.ReadAllBytes(G("UserLibs", "FooLib.dll")));
+        // The others are installed but stay off here: the pack's own profile turns them on.
+        Assert.Equal(FooDll, File.ReadAllBytes(G("Mods", "Old.dll.disabled")));
+        Assert.Equal(FooDll, File.ReadAllBytes(G("Mods", "New.dll.disabled")));
+        Assert.False(File.Exists(G("Mods", "Old.dll")));
+        Assert.False(File.Exists(G("Mods", "New.dll")));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Read_calls_a_mod_different_when_another_of_its_files_differs_or_is_missing(bool haveTheLibrary)
+    {
+        Put(FooDll, "Mods", "Foo.dll");
+        if (haveTheLibrary) Put(OtherLibDll, "UserLibs", "FooLib.dll");
+        var pack = Pack(Manifest(Mod("Foo", "Mods/Foo.dll", "UserLibs/FooLib.dll")), ("Mods/Foo.dll", FooDll), ("UserLibs/FooLib.dll", LibDll));
+
+        Assert.Equal(PackModStatus.Different, Read(pack).Mods.Single().Status);
+    }
+
+    [Fact]
+    public void Install_leaves_a_mod_you_already_have_alone_apart_from_its_configs()
+    {
+        // You installed Foo with a library this pack doesn't carry.
+        Put(FooDll, "Mods", "Foo.dll");
+        Put(LibDll, "UserLibs", "FooLib.dll");
+        var mine = new InstallRecord { Name = "Foo", NexusModId = 123, Files = { Path.Combine("Mods", "Foo.dll"), Path.Combine("UserLibs", "FooLib.dll") } };
+        _registry.Records.Add(mine);
+        _registry.Save();
+        Put(Zip.Text("mine"), "UserData", "Foo.json");
+        var pack = Pack(Manifest(Mod("Foo", "Mods/Foo.dll", "UserData/Foo.json", "UserData/Foo/Extra.cfg")),
+            ("Mods/Foo.dll", FooDll), ("UserData/Foo.json", Zip.Text("from pack")), ("UserData/Foo/Extra.cfg", Zip.Text("extra")));
+        var preview = Read(pack);
+        Assert.Equal(PackModStatus.Identical, preview.Mods.Single().Status);
+
+        _importer.Install(preview, overwriteConfigs: true);
+
+        Assert.Same(mine, Assert.Single(_registry.Records));
+        Assert.Equal(LibDll, File.ReadAllBytes(G("UserLibs", "FooLib.dll")));
+        // Its configs still follow the "use the pack's settings" box.
+        Assert.Equal("from pack", File.ReadAllText(G("UserData", "Foo.json")));
+        Assert.Equal("mine", File.ReadAllText(G("UserData", "Foo.json.bak")));
+        Assert.Equal("extra", File.ReadAllText(G("UserData", "Foo", "Extra.cfg")));
     }
 
     [Fact]
@@ -196,7 +265,7 @@ public class ModpackImportTests : IDisposable
         _importer.Install(Read(FooPack()), overwriteConfigs: false);
 
         Assert.Equal("mine", File.ReadAllText(G("UserData", "Foo.json")));
-        Assert.True(File.Exists(G("Mods", "Foo.dll")));
+        Assert.True(File.Exists(G("Mods", "Foo.dll.disabled")));
     }
 
     [Fact]

@@ -161,12 +161,32 @@ public class ProfileSwitcherTests : IDisposable
     {
         StoreSavesFor(_default, "stray");
 
-        Assert.Throws<InvalidOperationException>(() => _switcher.Switch(_other));
+        var refused = Assert.Throws<InvalidOperationException>(() => _switcher.Switch(_other));
+        Assert.DoesNotContain("delete", refused.Message, StringComparison.OrdinalIgnoreCase);
 
         Assert.Equal("A-save", File.ReadAllText(Slot(_saves)));
         Assert.Equal("stray", File.ReadAllText(Slot(_store.SavesDirFor(_default))));
         Assert.Same(_default, _store.Active);
         Assert.False(Directory.Exists(_backups));
+    }
+
+    [Fact]
+    public void RecoverInterruptedSwitch_leaves_a_switch_that_is_still_running_alone()
+    {
+        string? message = "not called";
+        _switcher.StepHook = step =>
+        {
+            // Picking a game folder mid-switch reloads the profiles and checks for an unfinished switch.
+            if (step == "saves-in")
+                message = new ProfileSwitcher(new ProfileStore(_store.Dir), _game, _saves, _backups).RecoverInterruptedSwitch();
+        };
+
+        _switcher.Switch(_other);
+
+        Assert.Null(message);
+        Assert.Same(_other, _store.Active);
+        Assert.Equal("A-save", File.ReadAllText(Slot(_store.SavesDirFor(_default))));
+        Assert.True(IsEmpty(_saves));
     }
 
     [Fact]

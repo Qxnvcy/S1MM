@@ -143,7 +143,7 @@ public class ProfileStoreTests : IDisposable
     }
 
     [Fact]
-    public void A_corrupt_profiles_file_is_kept_aside_rather_than_overwritten()
+    public void A_corrupt_profiles_file_is_kept_as_bad_and_reported()
     {
         _tmp.File(Path.Combine("profiles", "profiles.json"), "{ not json");
 
@@ -151,5 +151,34 @@ public class ProfileStoreTests : IDisposable
         store.EnsureDefault(_game);
 
         Assert.Equal("{ not json", File.ReadAllText(Path.Combine(_storeDir, "profiles.json.bad")));
+        Assert.Contains(Path.Combine(_storeDir, "profiles.json.bad"), store.LoadProblem);
+    }
+
+    [Fact]
+    public void A_profiles_file_that_cant_be_read_is_never_replaced()
+    {
+        var path = Path.Combine(_storeDir, "profiles.json");
+        new ProfileStore(_storeDir).EnsureDefault(_game);
+        var before = File.ReadAllText(path);
+
+        using (new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.None))
+            Assert.ThrowsAny<IOException>(() => new ProfileStore(_storeDir));
+
+        Assert.Equal(before, File.ReadAllText(path));
+    }
+
+    [Fact]
+    public void Profiles_with_bad_or_repeated_ids_get_ids_of_their_own()
+    {
+        var id = Guid.NewGuid().ToString("N");
+        _tmp.File(Path.Combine("profiles", "profiles.json"),
+            $$"""{"ActiveId":"{{id}}","Profiles":[{"Id":"{{id}}","Name":"A"},{"Id":"{{id}}","Name":"Copy of A"},{"Id":".","Name":"Dot"},{"Id":"..","Name":"Up"}]}""");
+
+        var store = new ProfileStore(_storeDir);
+
+        Assert.Equal(id, store.Profiles[0].Id);
+        Assert.Equal("A", store.Active!.Name);
+        Assert.Equal(4, store.Profiles.Select(p => p.Id).Distinct().Count());
+        Assert.All(store.Profiles, p => Assert.True(Guid.TryParseExact(p.Id, "N", out _), p.Id));
     }
 }

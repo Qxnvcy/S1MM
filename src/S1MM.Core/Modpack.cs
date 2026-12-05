@@ -1,5 +1,4 @@
 using System.IO.Compression;
-using System.Security.Cryptography;
 using System.Text.Json;
 
 namespace S1MM.Core;
@@ -238,20 +237,17 @@ public sealed class ModpackImporter
             foreach (var mod in manifest.Mods)
             {
                 var installed = ModpackFile.SourceOf(_game, ModpackFile.ToGameRelative(mod.MainFile));
-                var status = installed == null ? PackModStatus.New
-                    : SameBytes(installed, Path.Combine(dir, ModpackFile.ToGameRelative(mod.MainFile))) ? PackModStatus.Identical
-                    : PackModStatus.Different;
                 preview.Mods.Add(new PackModPreview
                 {
                     Mod = mod,
-                    Status = status,
+                    Status = installed == null ? PackModStatus.New : HaveAll(mod, dir) ? PackModStatus.Identical : PackModStatus.Different,
                     InstalledPath = installed,
                     InstalledVersion = installed == null ? null : MelonInfoReader.Read(installed).Version,
                 });
             }
 
             preview.ExistingConfigs.AddRange(manifest.Mods.SelectMany(m => m.Files)
-                .Where(f => f.StartsWith("UserData/", StringComparison.OrdinalIgnoreCase))
+                .Where(IsConfig)
                 .Select(ModpackFile.ToGameRelative)
                 .Where(f => File.Exists(Path.Combine(_game.RootPath, f)))
                 .Distinct(StringComparer.OrdinalIgnoreCase));
@@ -273,38 +269,101 @@ public sealed class ModpackImporter
         }
     }
 
-    /// <summary>Installs every mod whose <see cref="PackModPreview.Install"/> is ticked, one install record each.</summary>
+    /// <summary>
+    /// Installs every mod whose <see cref="PackModPreview.Install"/> is ticked, one install record each. A mod you
+    /// already have byte for byte only gets its configs. The profile you're on keeps its mods as they were: the
+    /// profile made from the pack is the one that turns the pack's mods on.
+    /// </summary>
     public IReadOnlyList<InstallRecord> Install(ModpackPreview preview, bool overwriteConfigs)
     {
+        var onBefore = new HashSet<string>(ProfileMods.ReadEnabled(_game), StringComparer.OrdinalIgnoreCase);
         var records = new List<InstallRecord>();
-        foreach (var item in preview.Mods.Where(m => m.Install))
+        try
         {
-            var staging = Path.Combine(Path.GetTempPath(), "S1MM", "staging", Guid.NewGuid().ToString("N"));
-            InstallPlan? plan = null;
-            try
+            foreach (var item in preview.Mods.Where(m => m.Install))
             {
-                foreach (var file in item.Mod.Files.Distinct(StringComparer.OrdinalIgnoreCase))
-                {
-                    var rel = ModpackFile.ToGameRelative(file);
-                    var dest = Path.Combine(staging, rel);
-                    Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
-                    File.Copy(Path.Combine(preview.ExtractedDir, rel), dest);
-                }
-                plan = _installer.PlanFolder(staging, overwriteConfigs);
-                // Read checked the pack; check what the installer made of it too.
-                var outside = plan.Files.Where(f => !f.Skipped).FirstOrDefault(f => !ModpackFile.IsSafePath(f.TargetRelative));
-                if (outside != null) throw new InvalidDataException($"This modpack can't be installed safely: {outside.TargetRelative}");
-                plan.SuggestedVersion = item.Mod.Version;
-                records.Add(_installer.Execute(plan, item.Mod.Name, item.Mod.NexusModId, null, preview.PackPath));
-            }
-            finally
-            {
-                if (plan != null) ModInstaller.Cleanup(plan);
-                else try { Directory.Delete(staging, true); } catch { /* best effort */ }
+                if (item.Status == PackModStatus.Identical) InstallConfigs(item.Mod, preview.ExtractedDir, overwriteConfigs);
+                else records.Add(InstallMod(item.Mod, preview, overwriteConfigs));
             }
         }
+        catch
+        {
+            // The install's own failure is the one to report.
+            try { KeepModsAsTheyWere(preview, onBefore); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+            throw;
+        }
+        KeepModsAsTheyWere(preview, onBefore);
         return records;
     }
+
+    private InstallRecord InstallMod(ModpackMod mod, ModpackPreview preview, bool overwriteConfigs)
+    {
+        var staging = Path.Combine(Path.GetTempPath(), "S1MM", "staging", Guid.NewGuid().ToString("N"));
+        InstallPlan? plan = null;
+        try
+        {
+            foreach (var file in mod.Files.Distinct(StringComparer.OrdinalIgnoreCase))
+            {
+                var rel = ModpackFile.ToGameRelative(file);
+                var dest = Path.Combine(staging, rel);
+                Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
+                File.Copy(Path.Combine(preview.ExtractedDir, rel), dest);
+            }
+            plan = _installer.PlanFolder(staging, overwriteConfigs);
+            // Read checked the pack; check what the installer made of it too.
+            var outside = plan.Files.Where(f => !f.Skipped).FirstOrDefault(f => !ModpackFile.IsSafePath(f.TargetRelative));
+            if (outside != null) throw new InvalidDataException($"This modpack can't be installed safely: {outside.TargetRelative}");
+            plan.SuggestedVersion = mod.Version;
+            return _installer.Execute(plan, mod.Name, mod.NexusModId, null, preview.PackPath);
+        }
+        finally
+        {
+            if (plan != null) ModInstaller.Cleanup(plan);
+            else try { Directory.Delete(staging, true); } catch { /* best effort */ }
+        }
+    }
+
+    /// <summary>For a mod you already have: adds the configs you don't have, and replaces yours only when asked (keeping a backup).</summary>
+    private void InstallConfigs(ModpackMod mod, string extractedDir, bool overwriteConfigs)
+    {
+        foreach (var file in mod.Files.Where(IsConfig))
+        {
+            var rel = ModpackFile.ToGameRelative(file);
+            var source = Path.Combine(extractedDir, rel);
+            var target = Path.Combine(_game.RootPath, rel);
+            if (File.Exists(target))
+            {
+                if (!overwriteConfigs || ModInstaller.SameContent(source, target)) continue;
+                File.Copy(target, ModInstaller.FreeBackupPath(target));
+            }
+            Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+            File.Copy(source, target, overwrite: true);
+        }
+    }
+
+    /// <summary>
+    /// Turns off what the install turned on, so the profile you're on keeps its mods. A mod that was already on keeps
+    /// all its files on: its new version may bring a library it needs.
+    /// </summary>
+    private void KeepModsAsTheyWere(ModpackPreview preview, HashSet<string> onBefore)
+    {
+        var keepOn = new HashSet<string>(preview.Mods
+            .Where(m => onBefore.Contains(ModpackFile.ToGameRelative(m.Mod.MainFile)))
+            .SelectMany(m => m.Mod.Files.Select(ModpackFile.ToGameRelative)), StringComparer.OrdinalIgnoreCase);
+        foreach (var mod in ModScanner.Scan(_game).Where(m => m.Enabled))
+        {
+            var rel = Path.GetRelativePath(_game.RootPath, mod.FilePath);
+            if (!onBefore.Contains(rel) && !keepOn.Contains(rel)) ModScanner.SetEnabled(mod, false);
+        }
+    }
+
+    /// <summary>True when the game already has every file of the mod, byte for byte. Configs don't count: the user decides about those.</summary>
+    private bool HaveAll(ModpackMod mod, string extractedDir) =>
+        mod.Files.Where(f => !IsConfig(f)).All(f =>
+            ModpackFile.SourceOf(_game, ModpackFile.ToGameRelative(f)) is { } mine &&
+            ModInstaller.SameContent(mine, Path.Combine(extractedDir, ModpackFile.ToGameRelative(f))));
+
+    private static bool IsConfig(string packPath) => packPath.StartsWith("UserData/", StringComparison.OrdinalIgnoreCase);
 
     /// <summary>The pack's enabled files as a profile's list (game-relative paths).</summary>
     public static List<string> ProfileEnabledMods(ModpackManifest m) => m.EnabledFiles.Select(ModpackFile.ToGameRelative).ToList();
@@ -368,12 +427,5 @@ public sealed class ModpackImporter
     {
         try { return ZipFile.OpenRead(path); }
         catch (InvalidDataException) { throw new InvalidDataException("This file isn't a modpack: it isn't a zip file, or it's damaged."); }
-    }
-
-    private static bool SameBytes(string a, string b)
-    {
-        using var sa = File.OpenRead(a);
-        using var sb = File.OpenRead(b);
-        return sa.Length == sb.Length && SHA256.HashData(sa).AsSpan().SequenceEqual(SHA256.HashData(sb));
     }
 }

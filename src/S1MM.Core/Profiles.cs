@@ -40,6 +40,8 @@ public sealed class ProfileStore
     public string FilePath => Path.Combine(Dir, "profiles.json");
     public IReadOnlyList<Profile> Profiles => _profiles;
     public Profile? Active => _profiles.FirstOrDefault(p => p.Id == _activeId);
+    /// <summary>Set when profiles.json was damaged and a new list was started; a message for the user.</summary>
+    public string? LoadProblem { get; private set; }
 
     /// <summary>Where this profile's saves are kept while it isn't active.</summary>
     public string SavesDirFor(Profile p) => Path.Combine(Dir, p.Id, "Saves");
@@ -111,23 +113,46 @@ public sealed class ProfileStore
         File.Move(tmp, FilePath, overwrite: true);
     }
 
+    /// <summary>
+    /// Reads profiles.json. A file that can't be read right now (locked, no access) throws: starting with an empty list
+    /// would save over every profile.
+    /// </summary>
     private void Load()
     {
+        if (!File.Exists(FilePath)) return;
+        FileModel? model;
         try
         {
-            if (!File.Exists(FilePath)) return;
-            var model = JsonSerializer.Deserialize<FileModel>(File.ReadAllText(FilePath));
-            if (model == null) return;
-            _profiles.AddRange(model.Profiles.Where(p => !string.IsNullOrWhiteSpace(p.Id)));
-            _activeId = model.ActiveId;
+            model = JsonSerializer.Deserialize<FileModel>(File.ReadAllText(FilePath));
         }
         catch (JsonException)
         {
             // Keep the damaged file for whoever wants to repair it; a fresh list is saved over the original.
-            try { File.Copy(FilePath, FilePath + ".bad", overwrite: true); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+            File.Copy(FilePath, FilePath + ".bad", overwrite: true);
+            LoadProblem = $"Your profiles list was damaged, so a new one was started. The old list was kept as {FilePath}.bad, " +
+                          $"and the saves of your other profiles are still in {Dir}.";
+            return;
         }
-        catch (IOException) { }
-        catch (UnauthorizedAccessException) { }
+        if (model == null) return;
+
+        bool changed = false;
+        var ids = new HashSet<Guid>();
+        foreach (var p in (model.Profiles ?? new()).OfType<Profile>())
+        {
+            bool isActive = _activeId == null && model.ActiveId != null && p.Id == model.ActiveId;
+            // An id names the folder holding the profile's saves. A hand-edited "." or a copied entry must never point
+            // at another profile's folder, so it gets a new id (and an empty folder of its own).
+            if (!Guid.TryParseExact(p.Id, "N", out var id) || !ids.Add(id))
+            {
+                id = Guid.NewGuid();
+                ids.Add(id);
+                changed = true;
+            }
+            p.Id = id.ToString("N");
+            if (isActive) _activeId = p.Id;
+            _profiles.Add(p);
+        }
+        if (changed) Save();
     }
 
     private Profile Own(Profile p) =>
@@ -150,6 +175,9 @@ public sealed class ProfileSwitcher
 {
     // In order. Undoing a step that never ran is harmless: its folders are empty.
     private static readonly string[] Steps = { "backup", "saves-out", "saves-in", "mods" };
+
+    // Profile folders with a switch running in this process. Its journal isn't a crash for a recovery check to undo.
+    private static readonly HashSet<string> Running = new(StringComparer.OrdinalIgnoreCase);
 
     private readonly ProfileStore _store;
     private readonly GameInstall _game;
@@ -179,8 +207,23 @@ public sealed class ProfileSwitcher
         if (Directory.Exists(setAside) && Directory.EnumerateFileSystemEntries(setAside).Any())
             throw new InvalidOperationException(
                 $"\"{from.Name}\" is active but also has saves set aside in {setAside}. " +
-                "Move them into the game's Saves folder or delete them, then try again. Nothing was changed.");
+                "Move them out of that folder, for example into the game's Saves folder, then try again.");
 
+        var key = Path.GetFullPath(_store.Dir);
+        lock (Running)
+            if (!Running.Add(key)) throw new InvalidOperationException("A profile switch is already running.");
+        try
+        {
+            return Run(from, to, setAside);
+        }
+        finally
+        {
+            lock (Running) Running.Remove(key);
+        }
+    }
+
+    private SwitchResult Run(Profile from, Profile to, string setAside)
+    {
         from.EnabledMods = ProfileMods.ReadEnabled(_game);
         _store.Save();
 
@@ -236,6 +279,8 @@ public sealed class ProfileSwitcher
     /// </summary>
     public string? RecoverInterruptedSwitch()
     {
+        lock (Running)
+            if (Running.Contains(Path.GetFullPath(_store.Dir))) return null;
         var path = JournalPath(_store);
         if (!File.Exists(path)) return null;
 

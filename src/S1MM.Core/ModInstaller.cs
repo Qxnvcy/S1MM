@@ -299,7 +299,7 @@ public sealed class ModInstaller
         var target = ResolveTarget(targetRel);
         bool exists = File.Exists(target);
         bool isUserConfig = targetRel.StartsWith("UserData", StringComparison.OrdinalIgnoreCase) && exists;
-        if (isUserConfig && !plan.OverwriteConfigs)
+        if (isUserConfig && (!plan.OverwriteConfigs || SameContent(source, target)))
         {
             plan.Files.Add(new PlannedFile(source, targetRel, true, true, "Keeping your existing config"));
             return;
@@ -358,7 +358,7 @@ public sealed class ModInstaller
                 throw new InvalidDataException($"Refusing to write outside the game folder: {f.TargetRelative}");
             Directory.CreateDirectory(Path.GetDirectoryName(target)!);
             if (plan.OverwriteConfigs && f.TargetRelative.StartsWith("UserData", StringComparison.OrdinalIgnoreCase) && File.Exists(target))
-                File.Copy(target, target + ".bak", overwrite: true);
+                File.Copy(target, FreeBackupPath(target));
             File.Copy(f.SourcePath, target, overwrite: true);
             record.Files.Add(Path.GetRelativePath(_game.RootPath, target));
         }
@@ -390,6 +390,23 @@ public sealed class ModInstaller
         if (relativePaths.Count == 0) return;
         record.Files.AddRange(relativePaths.Except(record.Files, StringComparer.OrdinalIgnoreCase));
         _registry.Save();
+    }
+
+    /// <summary>"X.bak", or "X.2.bak", "X.3.bak"… when that is taken, so an earlier backup is never overwritten.</summary>
+    internal static string FreeBackupPath(string path)
+    {
+        var bak = path + ".bak";
+        for (int i = 2; File.Exists(bak); i++) bak = $"{path}.{i}.bak";
+        return bak;
+    }
+
+    /// <summary>True when both files hold the same bytes.</summary>
+    internal static bool SameContent(string a, string b)
+    {
+        if (new FileInfo(a).Length != new FileInfo(b).Length) return false;
+        using var sa = File.OpenRead(a);
+        using var sb = File.OpenRead(b);
+        return SHA256.HashData(sa).AsSpan().SequenceEqual(SHA256.HashData(sb));
     }
 
     public static void Cleanup(InstallPlan plan)

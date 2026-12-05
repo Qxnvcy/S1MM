@@ -12,24 +12,42 @@ public partial class MainWindow
 {
     private ProfileStore? _profiles;
     private readonly ObservableCollection<ProfileRow> _profileRows = new();
-    /// <summary>Set when startup had to undo a profile switch that was cut short; shown once the window is up.</summary>
+    /// <summary>Set when loading the profiles needs the user's attention (a damaged list, an undone switch); shown once the window is up.</summary>
     private string? _profileRecoveryMessage;
+    /// <summary>True while a profile switch runs; the window is disabled and can't be closed meanwhile.</summary>
+    private bool _switching;
 
     private ProfileSwitcher NewSwitcher() => new(_profiles!, _game!, SaveFolders.SavesDir, SaveFolders.BackupsDir);
 
     /// <summary>Loads the profiles (making "Default" the first time) and undoes a switch that a crash cut short.</summary>
     private void LoadProfiles(GameInstall game)
     {
-        _profiles = ProfileStore.ForCurrentUser();
         try
         {
-            _profileRecoveryMessage = new ProfileSwitcher(_profiles, game, SaveFolders.SavesDir, SaveFolders.BackupsDir).RecoverInterruptedSwitch();
+            _profiles = ProfileStore.ForCurrentUser();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // Starting with an empty list would save over every profile, so profiles stay off until the file can be read.
+            Log.Error("Reading the profiles failed", ex);
+            _profiles = null;
+            _profileRecoveryMessage = $"Your profiles couldn't be read ({ex.Message}), so they're turned off for now. " +
+                                      "Nothing was changed. Restart the mod manager to try again.";
+            if (_startupDone) ShowProfileRecoveryMessage();
+            return;
+        }
+        string? recovered;
+        try
+        {
+            recovered = new ProfileSwitcher(_profiles, game, SaveFolders.SavesDir, SaveFolders.BackupsDir).RecoverInterruptedSwitch();
         }
         catch (Exception ex)
         {
             Log.Error("Undoing an unfinished profile switch failed", ex);
-            _profileRecoveryMessage = $"The last profile switch didn't finish, and undoing it failed: {ex.Message}\n\nThe mod manager will try again the next time it starts.";
+            recovered = $"The last profile switch didn't finish, and undoing it failed: {ex.Message}\n\nThe mod manager will try again the next time it starts.";
         }
+        var messages = new[] { _profiles.LoadProblem, recovered }.OfType<string>().ToList();
+        _profileRecoveryMessage = messages.Count > 0 ? string.Join("\n\n", messages) : null;
         _profiles.EnsureDefault(game);
         if (_startupDone) ShowProfileRecoveryMessage();
     }
@@ -118,6 +136,10 @@ public partial class MainWindow
         if (!EnsureSteamCloudOff()) return;
 
         await _installLock.WaitAsync();
+        // Until the switch is done, nothing may touch profiles, saves or mods, or pick another game folder.
+        var content = (UIElement)Content;
+        content.IsEnabled = false;
+        _switching = true;
         try
         {
             var switcher = NewSwitcher();
@@ -139,6 +161,8 @@ public partial class MainWindow
         }
         finally
         {
+            _switching = false;
+            content.IsEnabled = true;
             _installLock.Release();
         }
     }

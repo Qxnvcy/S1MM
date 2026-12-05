@@ -1472,6 +1472,13 @@ public partial class MainWindow : Window
 
     private void Window_Closing(object? sender, CancelEventArgs e)
     {
+        if (_switching)
+        {
+            // Quitting mid-switch would leave it to be undone at the next start; it only takes a moment.
+            e.Cancel = true;
+            SetStatus("Wait for the profile switch to finish, then close the mod manager.");
+            return;
+        }
         if (!ConfirmDiscardConfig()) { e.Cancel = true; return; }
         if (_downloads.Any(d => d.CanCancel || d.State == DownloadState.Installing) &&
             MessageBox.Show(this, "Downloads or installs are still running. Quit anyway?", Title, MessageBoxButton.YesNo) != MessageBoxResult.Yes)

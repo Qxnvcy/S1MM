@@ -116,6 +116,34 @@ public class ModInstallerTests : IDisposable
     }
 
     [Fact]
+    public void Replacing_a_config_again_keeps_every_earlier_version()
+    {
+        MyConfig();
+        _installer.Execute(PlanFolder(PackFolder(), overwriteConfigs: true), "Pack");
+        var updated = PackFolder();
+        File.WriteAllText(Path.Combine(updated, "UserData", "Foo.json"), "from updated pack");
+
+        _installer.Execute(PlanFolder(updated, overwriteConfigs: true), "Pack");
+
+        Assert.Equal("from updated pack", File.ReadAllText(G("UserData", "Foo.json")));
+        Assert.Equal("mine", File.ReadAllText(G("UserData", "Foo.json.bak")));
+        Assert.Equal("from pack", File.ReadAllText(G("UserData", "Foo.json.2.bak")));
+    }
+
+    [Fact]
+    public void Replacing_a_config_with_the_same_content_leaves_it_alone()
+    {
+        Directory.CreateDirectory(G("UserData"));
+        File.WriteAllText(G("UserData", "Foo.json"), "from pack");
+
+        var plan = PlanFolder(PackFolder(), overwriteConfigs: true);
+        Assert.True(plan.Files.Single(f => f.TargetRelative == Rel("UserData", "Foo.json")).Skipped);
+        _installer.Execute(plan, "Pack");
+
+        Assert.False(File.Exists(G("UserData", "Foo.json.bak")));
+    }
+
+    [Fact]
     public void Archive_with_mods_and_userdata_folders()
     {
         var zip = MakeZip("Cool Mod-123-1-0-0-1712345678.zip",
