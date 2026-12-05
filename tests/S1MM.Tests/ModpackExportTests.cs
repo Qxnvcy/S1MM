@@ -17,12 +17,13 @@ public class ModpackExportTests : IDisposable
         _game = GameLocator.Inspect(root);
         _installer = new ModInstaller(_game, new InstallRegistry(_tmp.Combine("registry", "installs.json")));
 
-        var zip = Zip.Create(_tmp.Combine("archives", "Foo.zip"),
-            ("Mods/Foo.dll", TestAssemblies.Bytes(p => TestAssemblies.Emit(p, "Foo", MelonKind.Mod, "Foo", "1.2.0"))),
-            ("Mods/Foo/assets.bundle", Zip.Text("bundle")),
-            ("UserLibs/Shared.dll", TestAssemblies.Bytes(TestAssemblies.EmitPlain)),
-            ("UserData/Foo.json", Zip.Text("{\"foo\":1}")));
-        _installer.Execute(_installer.Plan(zip), "Foo", nexusModId: 123);
+        var download = Path.Combine("download", "Foo");
+        _tmp.File(Path.Combine(download, "Mods", "Foo.dll"), TestAssemblies.Bytes(p => TestAssemblies.Emit(p, "Foo", MelonKind.Mod, "Foo", "1.2.0")));
+        _tmp.File(Path.Combine(download, "Mods", "Foo", "assets.bundle"), "bundle");
+        _tmp.File(Path.Combine(download, "UserLibs", "Shared.dll"), TestAssemblies.Bytes(TestAssemblies.EmitPlain));
+        _tmp.File(Path.Combine(download, "UserData", "Foo.json"), "{\"foo\":1}");
+        // PlanFolder, not Plan: Plan unpacks into the installer's shared staging folder, which ModInstallerTests tidies while it runs.
+        _installer.Execute(_installer.PlanFolder(_tmp.Combine(download)), "Foo", nexusModId: 123);
 
         File.WriteAllText(G("Mods", "Foo.s1mm-version"), "1.2.0");
         File.WriteAllText(G("UserData", "Foo.json.bak"), "old");

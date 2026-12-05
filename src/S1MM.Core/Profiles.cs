@@ -293,7 +293,8 @@ public sealed class ProfileSwitcher
         {
             File.Move(path, path + ".bad", overwrite: true);
             return "The last profile switch didn't finish, and S1MM couldn't tell how to undo it. " +
-                   $"Check your saves in {_savesDir}. The switch record was kept as {path}.bad.";
+                   $"Check your saves in {_savesDir}, and in the Saves folder of each profile under {_store.Dir}. " +
+                   $"The switch record was kept as {path}.bad.";
         }
 
         Rollback(journal, from, to);

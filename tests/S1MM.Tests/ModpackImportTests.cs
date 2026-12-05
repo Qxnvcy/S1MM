@@ -137,6 +137,83 @@ public class ModpackImportTests : IDisposable
         Assert.Equal("1.0.0", Named("Diff").InstalledVersion);
         Assert.Equal(PackModStatus.New, Named("New").Status);
         Assert.Null(Named("New").InstalledPath);
+        Assert.Equal("Already installed", Named("Same").StatusText);
+        Assert.Equal("New", Named("New").StatusText);
+    }
+
+    [Fact]
+    public void Read_shows_both_versions_when_you_have_a_different_one()
+    {
+        Put(OtherDll, "Mods", "Foo.dll");
+
+        var preview = Read(FooPack());
+
+        Assert.Equal("You have a different version (yours 1.0.0, pack 1.2.0)", preview.Mods.Single().StatusText);
+    }
+
+    [Fact]
+    public void Read_says_so_when_your_copy_of_the_same_version_differs()
+    {
+        Put(TestAssemblies.Bytes(p => TestAssemblies.Emit(p, "Foo2", MelonKind.Mod, "Foo", "1.2.0")), "Mods", "Foo.dll");
+
+        var preview = Read(FooPack());
+
+        Assert.Equal("Same version as yours (1.2.0), but the files differ", preview.Mods.Single().StatusText);
+    }
+
+    [Fact]
+    public void Read_leaves_out_files_a_pack_never_carries()
+    {
+        Put(Zip.Text("mine"), "UserData", "MelonPreferences.cfg");
+        var never = new[] { "UserData/MelonPreferences.cfg", "UserData/Foo.json.bak", "Mods/Foo.dll.s1mm-version" };
+        var m = Manifest(Mod("Foo", new[] { "Mods/Foo.dll", "UserData/Foo.json" }.Concat(never).ToArray()));
+        m.EnabledFiles.Add("UserData/MelonPreferences.cfg");
+        var pack = Pack(m, new[] { ("Mods/Foo.dll", FooDll), ("UserData/Foo.json", Zip.Text("from pack")) }
+            .Concat(never.Select(f => (f, Zip.Text("from pack")))).ToArray());
+
+        var preview = Read(pack);
+        _importer.Install(preview, overwriteConfigs: true);
+
+        Assert.Equal(new[] { "Mods/Foo.dll", "UserData/Foo.json" }, preview.Mods.Single().Mod.Files);
+        Assert.Equal(new[] { "Mods/Foo.dll" }, preview.Manifest.EnabledFiles);
+        Assert.Contains(preview.Warnings, w => never.All(w.Contains));
+        Assert.Equal("mine", File.ReadAllText(G("UserData", "MelonPreferences.cfg")));
+        Assert.False(File.Exists(G("UserData", "Foo.json.bak")));
+        Assert.False(File.Exists(G("Mods", "Foo.dll.s1mm-version")));
+    }
+
+    [Theory]
+    [InlineData("UserData/MelonPreferences.cfg")]
+    [InlineData("Mods/Foo.dll.bak")]
+    public void Read_rejects_a_mod_whose_main_file_a_pack_never_carries(string main)
+    {
+        var pack = Pack(Manifest(Mod("Odd", main)), (main, FooDll));
+
+        Assert.Throws<InvalidDataException>(() => Read(pack));
+    }
+
+    [Theory]
+    [InlineData("Mods/Foo.dll")]
+    [InlineData("mods/FOO.dll")]
+    public void Read_rejects_a_pack_that_holds_a_file_twice(string second)
+    {
+        var before = GameFiles();
+        var pack = Pack(Manifest(Mod("Foo", "Mods/Foo.dll")), ("Mods/Foo.dll", FooDll), (second, OtherDll));
+
+        var ex = Assert.Throws<InvalidDataException>(() => Read(pack));
+
+        Assert.Contains("Mods/Foo.dll", ex.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(before, GameFiles());
+    }
+
+    [Theory]
+    [InlineData("Mods/Foo.dll.")]
+    [InlineData("Mods/Foo.dll ")]
+    public void Read_rejects_names_windows_would_quietly_change(string name)
+    {
+        var pack = Pack(Manifest(Mod("Foo", name)), (name, FooDll));
+
+        Assert.Throws<InvalidDataException>(() => Read(pack));
     }
 
     [Fact]

@@ -145,6 +145,122 @@ public class SaveFoldersTests : IDisposable
     }
 
     [Fact]
+    public void Backup_leaves_no_temporary_file_when_it_fails()
+    {
+        var saves = MakeDir("saves", ("7656/SaveGame_1/Game.json", "a"));
+        var backups = _tmp.Combine("backups");
+
+        using (new FileStream(Path.Combine(saves, "7656", "SaveGame_1", "Game.json"), FileMode.Open, FileAccess.Read, FileShare.None))
+            Assert.ThrowsAny<IOException>(() => SaveFolders.Backup(saves, backups, "Default"));
+
+        Assert.Empty(Directory.GetFiles(backups));
+    }
+
+    [Fact]
+    public void MoveDirectoryAcrossVolumes_leaves_no_partial_copy_when_copying_fails()
+    {
+        var from = MakeDir("from", ("SaveGame_1/a.json", "a"), ("SaveGame_1/b.json", "b"));
+        var source = Path.Combine(from, "SaveGame_1");
+        var dest = _tmp.Combine("to", "SaveGame_1");
+
+        using (new FileStream(Path.Combine(source, "b.json"), FileMode.Open, FileAccess.Read, FileShare.None))
+            Assert.ThrowsAny<IOException>(() => SaveFolders.MoveDirectoryAcrossVolumes(source, dest));
+
+        Assert.False(Directory.Exists(dest));
+        Assert.Equal(new[] { "a.json", "b.json" }, Directory.GetFiles(source).Select(Path.GetFileName).Order().ToArray());
+    }
+
+    [Fact]
+    public void CopySlot_leaves_no_partial_copy_when_copying_fails()
+    {
+        var from = MakeDir("from", ("7656/SaveGame_1/a.json", "a"), ("7656/SaveGame_1/b.json", "b"));
+        var to = MakeDir("to");
+
+        using (new FileStream(Path.Combine(from, "7656", "SaveGame_1", "b.json"), FileMode.Open, FileAccess.Read, FileShare.None))
+            Assert.ThrowsAny<IOException>(() => SaveFolders.CopySlot(from, Path.Combine("7656", "SaveGame_1"), to));
+
+        Assert.Equal(0, SaveFolders.CountSaves(to));
+    }
+
+    [Fact]
+    public void ListBackups_lists_switch_and_deleted_profile_backups_newest_first()
+    {
+        var saves = MakeDir("saves", ("7656/SaveGame_1/Game.json", "a"));
+        var backups = _tmp.Combine("backups");
+        var first = SaveFolders.Backup(saves, backups, "Default")!;
+        Thread.Sleep(15);
+        var deleted = SaveFolders.Backup(saves, Path.Combine(backups, SaveFolders.DeletedProfilesFolder), "Old")!;
+        Thread.Sleep(15);
+        var last = SaveFolders.Backup(saves, backups, "Second")!;
+
+        var list = SaveFolders.ListBackups(backups);
+
+        Assert.Equal(new[] { last, deleted, first }, list.Select(b => b.ZipPath));
+        Assert.Equal(new[] { "Second", "Old", "Default" }, list.Select(b => b.ProfileName));
+        Assert.Equal(new[] { false, true, false }, list.Select(b => b.OfDeletedProfile));
+        Assert.All(list, b => Assert.True((DateTime.Now - b.TakenAt).Duration() < TimeSpan.FromMinutes(1)));
+        Assert.Empty(SaveFolders.ListBackups(_tmp.Combine("missing")));
+    }
+
+    [Fact]
+    public void ListSlotsInBackup_lists_the_slots_a_backup_holds()
+    {
+        var saves = MakeDir("saves",
+            ("9999/SaveGame_1/Game.json", "c"), ("7656/SaveGame_2/Game.json", "b"), ("7656/SaveGame_1/Game.json", "a"),
+            ("7656/SaveGame_1/Players/Player_0/Inventory.json", "inv"), ("7656/Backups/Game.json", "not a slot"));
+        var zip = SaveFolders.Backup(saves, _tmp.Combine("backups"), "Default")!;
+
+        var slots = SaveFolders.ListSlotsInBackup(zip);
+
+        Assert.Equal(
+            new[] { Path.Combine("7656", "SaveGame_1"), Path.Combine("7656", "SaveGame_2"), Path.Combine("9999", "SaveGame_1") },
+            slots.Select(s => s.Slot));
+    }
+
+    [Fact]
+    public void CopySlotFromBackup_copies_one_slot_into_the_first_free_slot()
+    {
+        var saves = MakeDir("saves", ("7656/SaveGame_3/Game.json", "mine"), ("7656/SaveGame_3/Players/Player_0/Inventory.json", "inv"),
+            ("7656/SaveGame_1/Game.json", "not this one"));
+        var zip = SaveFolders.Backup(saves, _tmp.Combine("backups"), "Default")!;
+        var to = MakeDir("to", ("7656/SaveGame_1/Game.json", "other"));
+
+        var result = SaveFolders.CopySlotFromBackup(zip, Path.Combine("7656", "SaveGame_3"), to);
+
+        Assert.Equal(Path.Combine(to, "7656", "SaveGame_2"), result);
+        Assert.Equal(new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        {
+            [Path.Combine("7656", "SaveGame_1", "Game.json")] = "other",
+            [Path.Combine("7656", "SaveGame_2", "Game.json")] = "mine",
+            [Path.Combine("7656", "SaveGame_2", "Players", "Player_0", "Inventory.json")] = "inv",
+        }, Snapshot(to));
+    }
+
+    [Fact]
+    public void CopySlotFromBackup_returns_null_when_every_slot_is_taken()
+    {
+        var saves = MakeDir("saves", ("7656/SaveGame_1/Game.json", "mine"));
+        var zip = SaveFolders.Backup(saves, _tmp.Combine("backups"), "Default")!;
+        var to = MakeDir("to", Enumerable.Range(1, 5).Select(i => ($"7656/SaveGame_{i}/Game.json", "x")).ToArray());
+
+        Assert.Null(SaveFolders.CopySlotFromBackup(zip, Path.Combine("7656", "SaveGame_1"), to));
+        Assert.Equal(5, SaveFolders.CountSaves(to));
+    }
+
+    [Fact]
+    public void CopySlotFromBackup_refuses_a_backup_whose_entries_leave_the_slot()
+    {
+        var zip = Zip.Create(_tmp.Combine("backups", "evil.zip"),
+            ("7656/SaveGame_1/Game.json", Zip.Text("a")), ("7656/SaveGame_1/../../../evil.txt", Zip.Text("evil")));
+        var to = MakeDir("to");
+
+        Assert.Throws<InvalidDataException>(() => SaveFolders.CopySlotFromBackup(zip, Path.Combine("7656", "SaveGame_1"), to));
+
+        Assert.Empty(Directory.EnumerateFileSystemEntries(to));
+        Assert.False(File.Exists(_tmp.Combine("evil.txt")));
+    }
+
+    [Fact]
     public void Safe_replaces_invalid_characters()
     {
         Assert.Equal("Friday_ Night_2", FileNames.Safe("Friday: Night/2"));

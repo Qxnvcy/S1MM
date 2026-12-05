@@ -13,14 +13,9 @@ public partial class ModpackImportDialog : Window
         public Row(PackModPreview preview) => _preview = preview;
 
         public string Name => _preview.Mod.Name;
-        public string? Version => _preview.Mod.Version;
+        public string? Version => _preview.PackVersion;
         public string? Author => _preview.Mod.Author;
-        public string Status => _preview.Status switch
-        {
-            PackModStatus.New => "New",
-            PackModStatus.Identical => "Already installed",
-            _ => "You have a different version",
-        };
+        public string Status => _preview.StatusText;
         /// <summary>Only a different version is a choice: new mods are needed and identical ones change nothing.</summary>
         public bool CanChoose => _preview.Status == PackModStatus.Different;
         public bool Install

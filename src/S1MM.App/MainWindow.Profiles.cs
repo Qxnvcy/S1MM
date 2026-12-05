@@ -191,7 +191,7 @@ public partial class MainWindow
         try
         {
             // Kept apart from the switch backups, which only keep the newest 20.
-            var zip = SaveFolders.Backup(_profiles.SavesDirFor(p), Path.Combine(SaveFolders.BackupsDir, "deleted-profiles"), p.Name, keep: int.MaxValue);
+            var zip = SaveFolders.Backup(_profiles.SavesDirFor(p), SaveFolders.DeletedProfilesDir, p.Name, keep: int.MaxValue);
             var folder = Path.GetDirectoryName(_profiles.SavesDirFor(p))!;
             if (Directory.Exists(folder)) Directory.Delete(folder, true);
             _profiles.Remove(p);
@@ -208,16 +208,20 @@ public partial class MainWindow
     private void CopySave_Click(object sender, RoutedEventArgs e)
     {
         if (!RequireGame() || _profiles == null) return;
-        var saves = new List<CopySaveDialog.SaveChoice>();
-        foreach (var p in _profiles.Profiles.Where(p => p != _profiles.Active))
+        List<CopySaveDialog.SaveChoice> saves;
+        try
         {
-            var dir = _profiles.SavesDirFor(p);
-            foreach (var slot in SaveFolders.ListSlots(dir))
-                saves.Add(new CopySaveDialog.SaveChoice(p, slot, LastWritten(Path.Combine(dir, slot)).ToString("g")));
+            saves = SavesToCopy(_profiles);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Log.Error("Listing saves to copy failed", ex);
+            MessageBox.Show(this, $"Couldn't read your saves: {ex.Message}", Title, MessageBoxButton.OK, MessageBoxImage.Error);
+            return;
         }
         if (saves.Count == 0)
         {
-            MessageBox.Show(this, "None of your other profiles has a save yet.", Title, MessageBoxButton.OK, MessageBoxImage.Information);
+            MessageBox.Show(this, "Your other profiles and your save backups have no saves yet.", Title, MessageBoxButton.OK, MessageBoxImage.Information);
             return;
         }
         var dlg = new CopySaveDialog(saves) { Owner = this };
@@ -225,20 +229,52 @@ public partial class MainWindow
         if (!EnsureGameNotRunning("copying a save")) return;
         try
         {
-            var copied = SaveFolders.CopySlot(_profiles.SavesDirFor(chosen.Owner), chosen.Slot, SaveFolders.SavesDir);
+            int slots = SaveSlots.Count(_game!);
+            var copied = chosen.BackupZip != null
+                ? SaveFolders.CopySlotFromBackup(chosen.BackupZip, chosen.Slot, SaveFolders.SavesDir, slots)
+                : SaveFolders.CopySlot(chosen.ProfileSavesDir!, chosen.Slot, SaveFolders.SavesDir, slots);
             if (copied == null)
             {
-                MessageBox.Show(this, "No free save slot in this profile.", Title, MessageBoxButton.OK, MessageBoxImage.Information);
+                MessageBox.Show(this, $"All {slots} save slots of this profile are in use, so there's no room for a copy.", Title,
+                    MessageBoxButton.OK, MessageBoxImage.Information);
                 return;
             }
             RefreshAll();
-            SetStatus($"Copied {chosen.Slot} from \"{chosen.ProfileName}\" into {Path.GetFileName(copied)}.");
+            SetStatus($"Copied {chosen.Slot} ({chosen.From}) into {Path.GetFileName(copied)}.");
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or InvalidDataException)
         {
             Log.Error("Copying a save failed", ex);
             MessageBox.Show(this, $"Couldn't copy the save: {ex.Message}", Title, MessageBoxButton.OK, MessageBoxImage.Error);
         }
+    }
+
+    /// <summary>The saves of every inactive profile, then the saves in every backup, newest backup first.</summary>
+    private static List<CopySaveDialog.SaveChoice> SavesToCopy(ProfileStore profiles)
+    {
+        var saves = new List<CopySaveDialog.SaveChoice>();
+        foreach (var p in profiles.Profiles.Where(p => p != profiles.Active))
+        {
+            var dir = profiles.SavesDirFor(p);
+            foreach (var slot in SaveFolders.ListSlots(dir))
+                saves.Add(new(p.Name, slot, LastWritten(Path.Combine(dir, slot)).ToString("g"), ProfileSavesDir: dir));
+        }
+        foreach (var backup in SaveFolders.ListBackups(SaveFolders.BackupsDir))
+        {
+            IReadOnlyList<BackupSlot> slots;
+            try { slots = SaveFolders.ListSlotsInBackup(backup.ZipPath); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException)
+            {
+                Log.Error($"Skipping the save backup {backup.ZipPath}", ex);
+                continue;
+            }
+            var from = backup.OfDeletedProfile
+                ? $"Deleted profile \"{backup.ProfileName}\""
+                : $"Backup of \"{backup.ProfileName}\", {backup.TakenAt:g}";
+            foreach (var slot in slots)
+                saves.Add(new(from, slot.Slot, slot.LastWritten.ToString("g"), BackupZip: backup.ZipPath));
+        }
+        return saves;
     }
 
     private static DateTime LastWritten(string dir) =>
@@ -358,7 +394,7 @@ public partial class MainWindow
                 ModpackImporter.Cleanup(preview);
             }
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException)
+        catch (Exception ex) // a pack can fail in more ways than these; never let one end silently
         {
             Log.Error("Importing a modpack failed", ex);
             RefreshAll();

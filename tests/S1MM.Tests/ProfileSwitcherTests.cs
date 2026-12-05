@@ -276,6 +276,7 @@ public class ProfileSwitcherTests : IDisposable
         var message = _switcher.RecoverInterruptedSwitch();
 
         Assert.NotNull(message);
+        Assert.Contains($"each profile under {_store.Dir}", message);
         Assert.False(File.Exists(Journal));
         Assert.True(File.Exists(Journal + ".bad"));
         Assert.Equal("A-save", File.ReadAllText(Slot(_saves)));

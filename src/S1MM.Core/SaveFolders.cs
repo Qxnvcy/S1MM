@@ -14,6 +14,73 @@ public static class FileNames
         var cleaned = new string(name.Select(c => invalid.Contains(c) ? '_' : c).ToArray()).Trim().TrimEnd('.', ' ');
         return cleaned.Length == 0 ? "untitled" : cleaned;
     }
+
+    /// <summary>
+    /// One file or folder name that Windows keeps exactly as written: not empty, not "." or "..", no invalid
+    /// characters and no trailing dot or space (Windows would quietly drop those and write somewhere else).
+    /// </summary>
+    internal static bool IsPlain(string name) =>
+        name.Length > 0 && name.IndexOfAny(Path.GetInvalidFileNameChars()) < 0 && !name.EndsWith('.') && !name.EndsWith(' ');
+}
+
+/// <summary>A zip made by <see cref="SaveFolders.Backup"/>: of the Saves folder before a profile switch, or of a deleted profile's saves.</summary>
+public sealed record SaveBackup(string ZipPath, string ProfileName, DateTime TakenAt, bool OfDeletedProfile);
+
+/// <summary>A save slot ("7656\SaveGame_2") inside a backup zip, and when its newest file was written.</summary>
+public sealed record BackupSlot(string Slot, DateTime LastWritten);
+
+/// <summary>
+/// How many save slots the game's menu shows: 5, or with the Save Expansion mod (Nexus 2374) its "Save-slot capacity"
+/// setting, which is 10 unless set to 15 or 20.
+/// </summary>
+public static class SaveSlots
+{
+    public const int Vanilla = 5;
+    public const int Max = 20;
+    public const int SaveExpansionNexusId = 2374;
+    private const int SaveExpansionDefault = 10;
+
+    public static int Count(GameInstall game)
+    {
+        if (!ModScanner.Scan(game).Any(m => m.Enabled && IsSaveExpansion(m))) return Vanilla;
+        return ReadCapacity(Path.Combine(game.UserDataPath, "MelonPreferences.cfg")) ?? SaveExpansionDefault;
+    }
+
+    private static bool IsSaveExpansion(ModInfo mod) =>
+        mod.NexusModId == SaveExpansionNexusId ||
+        Letters(mod.Name).Contains("saveexpansion") ||
+        Letters(Path.GetFileNameWithoutExtension(mod.BaseFileName)).Contains("saveexpansion");
+
+    private static string Letters(string s) => new(s.Where(char.IsLetterOrDigit).Select(char.ToLowerInvariant).ToArray());
+
+    /// <summary>Save Expansion's capacity from MelonLoader's settings: the number under [SaveExpansion] whose name says "capacity".</summary>
+    private static int? ReadCapacity(string cfgPath)
+    {
+        try
+        {
+            if (!File.Exists(cfgPath)) return null;
+            string? section = null;
+            foreach (var raw in File.ReadLines(cfgPath))
+            {
+                var line = raw.Trim();
+                if (line.StartsWith('#')) continue;
+                if (line.StartsWith('[') && line.EndsWith(']'))
+                {
+                    section = Letters(line[1..^1]);
+                    continue;
+                }
+                var eq = line.IndexOf('=');
+                if (section != "saveexpansion" || eq <= 0 || !line[..eq].Contains("capacity", StringComparison.OrdinalIgnoreCase)) continue;
+                var value = line[(eq + 1)..];
+                var comment = value.IndexOf('#');
+                if (comment >= 0) value = value[..comment];
+                if (int.TryParse(value.Trim().Trim('"'), NumberStyles.Integer, CultureInfo.InvariantCulture, out var n))
+                    return Math.Clamp(n, Vanilla, Max);
+            }
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { /* the default will do */ }
+        return null;
+    }
 }
 
 /// <summary>
@@ -31,7 +98,14 @@ public static class SaveFolders
     /// <summary>Zip backups of the Saves folder, made before every profile switch.</summary>
     public static string BackupsDir => Path.Combine(AppPaths.DataDir, "save-backups");
 
+    /// <summary>The subfolder of the backups folder that keeps the saves of deleted profiles (never thinned out).</summary>
+    public const string DeletedProfilesFolder = "deleted-profiles";
+    public static string DeletedProfilesDir => Path.Combine(BackupsDir, DeletedProfilesFolder);
+
     private static readonly Regex SlotName = new(@"^SaveGame_(\d+)$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
+    /// <summary>Backup zips are named "&lt;this&gt;-&lt;profile&gt;.zip", so name order is age order.</summary>
+    private const string StampFormat = "yyyyMMdd-HHmmss-fff";
 
     /// <summary>
     /// Moves everything inside <paramref name="from"/> into <paramref name="to"/> (created if needed).
@@ -72,7 +146,7 @@ public static class SaveFolders
 
     /// <summary>
     /// Zips the whole Saves folder into <paramref name="backupsDir"/> and keeps only the newest <paramref name="keep"/> zips there.
-    /// Returns the zip's path, or null when there is nothing to back up.
+    /// Returns the zip's path, or null when there is nothing to back up. A failed backup leaves nothing behind.
     /// </summary>
     public static string? Backup(string savesDir, string backupsDir, string label, int keep = 20)
     {
@@ -81,26 +155,53 @@ public static class SaveFolders
         if (files.Count == 0) return null;
 
         Directory.CreateDirectory(backupsDir);
-        var stem = DateTime.Now.ToString("yyyyMMdd-HHmmss-fff", CultureInfo.InvariantCulture) + "-" + FileNames.Safe(label);
+        var stem = DateTime.Now.ToString(StampFormat, CultureInfo.InvariantCulture) + "-" + FileNames.Safe(label);
         var path = Path.Combine(backupsDir, stem + ".zip");
         for (int n = 2; File.Exists(path); n++) path = Path.Combine(backupsDir, $"{stem}-{n}.zip");
 
         var tmp = path + ".tmp";
-        using (var fs = File.Create(tmp))
-        using (var zip = new ZipArchive(fs, ZipArchiveMode.Create))
+        try
         {
-            foreach (var file in files)
-                zip.CreateEntryFromFile(file, Path.GetRelativePath(savesDir, file).Replace('\\', '/'), CompressionLevel.Optimal);
+            using (var fs = File.Create(tmp))
+            using (var zip = new ZipArchive(fs, ZipArchiveMode.Create))
+            {
+                foreach (var file in files)
+                    zip.CreateEntryFromFile(file, Path.GetRelativePath(savesDir, file).Replace('\\', '/'), CompressionLevel.Optimal);
+            }
+            File.Move(tmp, path);
         }
-        File.Move(tmp, path);
+        catch
+        {
+            try { File.Delete(tmp); } catch { /* best effort */ }
+            throw;
+        }
 
-        // Names start with the timestamp, so name order is age order.
         foreach (var old in Directory.GetFiles(backupsDir, "*.zip").OrderByDescending(f => Path.GetFileName(f), StringComparer.Ordinal).Skip(keep))
         {
             try { File.Delete(old); }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException) { /* try again next time */ }
         }
         return path;
+    }
+
+    /// <summary>The backup zips in <paramref name="backupsDir"/> and in its deleted-profiles folder, newest first.</summary>
+    public static IReadOnlyList<SaveBackup> ListBackups(string backupsDir)
+    {
+        var backups = new List<SaveBackup>();
+        foreach (var (dir, ofDeletedProfile) in new[] { (backupsDir, false), (Path.Combine(backupsDir, DeletedProfilesFolder), true) })
+        {
+            if (!Directory.Exists(dir)) continue;
+            foreach (var zip in Directory.EnumerateFiles(dir, "*.zip"))
+            {
+                var stem = Path.GetFileNameWithoutExtension(zip);
+                if (stem.Length > StampFormat.Length + 1 && stem[StampFormat.Length] == '-' &&
+                    DateTime.TryParseExact(stem[..StampFormat.Length], StampFormat, CultureInfo.InvariantCulture, DateTimeStyles.None, out var takenAt))
+                    backups.Add(new SaveBackup(zip, stem[(StampFormat.Length + 1)..], takenAt, ofDeletedProfile));
+                else
+                    backups.Add(new SaveBackup(zip, stem, File.GetLastWriteTime(zip), ofDeletedProfile));
+            }
+        }
+        return backups.OrderByDescending(b => b.TakenAt).ToList();
     }
 
     /// <summary>Save slots ("7656\SaveGame_1") relative to <paramref name="savesDir"/>, by SteamID then slot number.</summary>
@@ -125,23 +226,98 @@ public static class SaveFolders
 
     public static int CountSaves(string savesDir) => ListSlots(savesDir).Count;
 
+    /// <summary>The save slots in a backup zip, by SteamID then slot number, like <see cref="ListSlots"/>.</summary>
+    public static IReadOnlyList<BackupSlot> ListSlotsInBackup(string zipPath)
+    {
+        using var zip = ZipFile.OpenRead(zipPath);
+        var slots = new Dictionary<string, (string steamId, int number, DateTime lastWritten)>(StringComparer.OrdinalIgnoreCase);
+        foreach (var entry in zip.Entries)
+        {
+            var parts = entry.FullName.Replace('\\', '/').Split('/');
+            if (parts.Length < 3 || !FileNames.IsPlain(parts[0])) continue;
+            var match = SlotName.Match(parts[1]);
+            if (!match.Success) continue;
+            int.TryParse(match.Groups[1].Value, NumberStyles.None, CultureInfo.InvariantCulture, out var number);
+            var slot = Path.Combine(parts[0], parts[1]);
+            var written = entry.LastWriteTime.LocalDateTime;
+            if (!slots.TryGetValue(slot, out var seen) || written > seen.lastWritten) slots[slot] = (parts[0], number, written);
+        }
+        return slots
+            .OrderBy(s => s.Value.steamId, StringComparer.Ordinal)
+            .ThenBy(s => s.Value.number)
+            .Select(s => new BackupSlot(s.Key, s.Value.lastWritten))
+            .ToList();
+    }
+
     /// <summary>
     /// Copies one save slot into the first free SaveGame_N (N = 1…<paramref name="maxSlots"/>) under the same SteamID
     /// folder of <paramref name="toSavesDir"/>. Returns the new slot's path, or null when every slot is taken.
+    /// A copy that fails part way is removed.
     /// </summary>
-    public static string? CopySlot(string fromSavesDir, string slotRelative, string toSavesDir, int maxSlots = 5)
+    public static string? CopySlot(string fromSavesDir, string slotRelative, string toSavesDir, int maxSlots = SaveSlots.Vanilla)
     {
         var source = Path.Combine(fromSavesDir, slotRelative);
         if (!Directory.Exists(source)) throw new DirectoryNotFoundException($"Save not found: {source}");
         var steamId = Path.GetDirectoryName(slotRelative);
         if (string.IsNullOrEmpty(steamId)) throw new ArgumentException($"Not a save slot: {slotRelative}", nameof(slotRelative));
 
+        var dest = FreeSlot(toSavesDir, steamId, maxSlots);
+        if (dest != null) CopyDirectoryOrNothing(source, dest);
+        return dest;
+    }
+
+    /// <summary>
+    /// Like <see cref="CopySlot"/>, for a slot inside a backup zip. Throws <see cref="InvalidDataException"/>, before
+    /// writing anything, when a name in the zip would land outside the new slot.
+    /// </summary>
+    public static string? CopySlotFromBackup(string zipPath, string slotRelative, string toSavesDir, int maxSlots = SaveSlots.Vanilla)
+    {
+        var parts = slotRelative.Split('\\', '/');
+        if (parts.Length != 2 || !FileNames.IsPlain(parts[0]) || !SlotName.IsMatch(parts[1]))
+            throw new ArgumentException($"Not a save slot: {slotRelative}", nameof(slotRelative));
+        var prefix = parts[0] + "/" + parts[1] + "/";
+
+        using var zip = ZipFile.OpenRead(zipPath);
+        var entries = zip.Entries.Where(e => e.FullName.Replace('\\', '/').StartsWith(prefix, StringComparison.OrdinalIgnoreCase)).ToList();
+        if (entries.Count == 0) throw new DirectoryNotFoundException($"Save not found: {slotRelative} in {zipPath}");
+
+        var dest = FreeSlot(toSavesDir, parts[0], maxSlots);
+        if (dest == null) return null;
+        var root = Path.GetFullPath(dest) + Path.DirectorySeparatorChar;
+        var files = new List<(ZipArchiveEntry entry, string target)>();
+        foreach (var entry in entries)
+        {
+            var rel = entry.FullName.Replace('\\', '/')[prefix.Length..];
+            if (rel.Length == 0 || rel.EndsWith('/')) continue; // a folder: its files bring it along
+            var target = Path.GetFullPath(Path.Combine(dest, rel.Replace('/', Path.DirectorySeparatorChar)));
+            if (!rel.Split('/').All(FileNames.IsPlain) || !target.StartsWith(root, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException($"This backup can't be unpacked safely: {entry.FullName}");
+            files.Add((entry, target));
+        }
+
+        try
+        {
+            Directory.CreateDirectory(dest);
+            foreach (var (entry, target) in files)
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+                entry.ExtractToFile(target);
+            }
+        }
+        catch
+        {
+            try { Directory.Delete(dest, true); } catch { /* best effort */ }
+            throw;
+        }
+        return dest;
+    }
+
+    private static string? FreeSlot(string savesDir, string steamId, int maxSlots)
+    {
         for (int i = 1; i <= maxSlots; i++)
         {
-            var dest = Path.Combine(toSavesDir, steamId, "SaveGame_" + i.ToString(CultureInfo.InvariantCulture));
-            if (Directory.Exists(dest) || File.Exists(dest)) continue;
-            CopyDirectory(source, dest);
-            return dest;
+            var dest = Path.Combine(savesDir, steamId, "SaveGame_" + i.ToString(CultureInfo.InvariantCulture));
+            if (!Directory.Exists(dest) && !File.Exists(dest)) return dest;
         }
         return null;
     }
@@ -155,10 +331,21 @@ public static class SaveFolders
             File.Copy(file, Path.Combine(dest, Path.GetRelativePath(source, file)));
     }
 
-    /// <summary>Copy, check the copy, then delete the original (Directory.Move can't cross drives).</summary>
-    private static void MoveDirectoryAcrossVolumes(string source, string dest)
+    /// <summary>Copies a folder to a new <paramref name="dest"/>; when a file fails, removes the half-made copy and rethrows.</summary>
+    private static void CopyDirectoryOrNothing(string source, string dest)
     {
-        CopyDirectory(source, dest);
+        try { CopyDirectory(source, dest); }
+        catch
+        {
+            try { if (Directory.Exists(dest)) Directory.Delete(dest, true); } catch { /* best effort */ }
+            throw;
+        }
+    }
+
+    /// <summary>Copy, check the copy, then delete the original (Directory.Move can't cross drives).</summary>
+    internal static void MoveDirectoryAcrossVolumes(string source, string dest)
+    {
+        CopyDirectoryOrNothing(source, dest);
         static (int count, long bytes) Measure(string dir)
         {
             var files = Directory.EnumerateFiles(dir, "*", SearchOption.AllDirectories).Select(f => new FileInfo(f)).ToList();
