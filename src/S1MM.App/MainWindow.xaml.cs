@@ -552,8 +552,11 @@ public partial class MainWindow : Window
     private async void Window_Drop(object sender, DragEventArgs e)
     {
         if (e.Data.GetData(DataFormats.FileDrop) is not string[] files) return;
-        foreach (var f in files.Where(ModInstaller.IsSupportedFile))
-            await InstallFileAsync(f, interactive: true);
+        foreach (var f in files)
+        {
+            if (ModpackFile.IsModpack(f)) await ImportModpackAsync(f);
+            else if (ModInstaller.IsSupportedFile(f)) await InstallFileAsync(f, interactive: true);
+        }
     }
 
     private async void InstallFromFile_Click(object sender, RoutedEventArgs e)
@@ -562,11 +565,15 @@ public partial class MainWindow : Window
         var dlg = new OpenFileDialog
         {
             Title = "Choose mod archive(s) or dll(s)",
-            Filter = "Mod files (*.zip;*.7z;*.rar;*.dll)|*.zip;*.7z;*.rar;*.dll|All files (*.*)|*.*",
+            Filter = "Mod files (*.zip;*.7z;*.rar;*.dll;*.s1pack)|*.zip;*.7z;*.rar;*.dll;*.s1pack|All files (*.*)|*.*",
             Multiselect = true,
         };
         if (dlg.ShowDialog(this) != true) return;
-        foreach (var f in dlg.FileNames) await InstallFileAsync(f, interactive: true);
+        foreach (var f in dlg.FileNames)
+        {
+            if (ModpackFile.IsModpack(f)) await ImportModpackAsync(f);
+            else await InstallFileAsync(f, interactive: true);
+        }
     }
 
     /// <summary>Plans, optionally confirms, and installs a mod file. Returns true on success.</summary>
@@ -1106,6 +1113,7 @@ public partial class MainWindow : Window
     {
         if (!_startupDone) { _pendingArgs.Add(arg); return; }
         if (arg.StartsWith("nxm:", StringComparison.OrdinalIgnoreCase)) _ = HandleNxmAsync(arg);
+        else if (File.Exists(arg) && ModpackFile.IsModpack(arg)) _ = ImportModpackAsync(arg);
         else if (File.Exists(arg) && ModInstaller.IsSupportedFile(arg)) _ = InstallFileAsync(arg, interactive: true);
     }
 

@@ -317,7 +317,7 @@ public sealed class ModpackImporter
     /// <summary>Reads modpack.json and checks every name in the zip and the manifest before anything is unpacked.</summary>
     private static ModpackManifest ReadAndCheck(string packPath)
     {
-        using var zip = ZipFile.OpenRead(packPath);
+        using var zip = OpenZip(packPath);
         var manifestEntry = zip.GetEntry(ModpackFile.ManifestName)
                             ?? throw new InvalidDataException("This isn't a modpack: it has no modpack.json.");
         ModpackManifest? manifest;
@@ -363,6 +363,12 @@ public sealed class ModpackImporter
     }
 
     private static InvalidDataException Unsafe(string path) => new($"This modpack can't be installed safely: {path}");
+
+    private static ZipArchive OpenZip(string path)
+    {
+        try { return ZipFile.OpenRead(path); }
+        catch (InvalidDataException) { throw new InvalidDataException("This file isn't a modpack: it isn't a zip file, or it's damaged."); }
+    }
 
     private static bool SameBytes(string a, string b)
     {

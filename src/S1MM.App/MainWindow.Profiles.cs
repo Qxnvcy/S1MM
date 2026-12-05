@@ -1,6 +1,8 @@
 using System.Collections.ObjectModel;
 using System.IO;
+using System.Reflection;
 using System.Windows;
+using Microsoft.Win32;
 using S1MM.Core;
 
 namespace S1MM.App;
@@ -223,5 +225,128 @@ public partial class MainWindow
     {
         Directory.CreateDirectory(SaveFolders.BackupsDir);
         OpenPath(SaveFolders.BackupsDir);
+    }
+
+    // ------------------------------------------------------------------------------------
+    // Modpacks
+    // ------------------------------------------------------------------------------------
+
+    /// <summary>Exports the selected profile (or the active one) as a .s1pack.</summary>
+    private async void ExportModpack_Click(object sender, RoutedEventArgs e)
+    {
+        if (!RequireGame() || _profiles?.Active is not { } active || _installer == null) return;
+        var profile = ProfilesGrid.SelectedItem is ProfileRow row ? row.Profile : active;
+        var game = _game!;
+        var installer = _installer;
+        // The active profile's mods are whatever is on right now; another profile's are as it last left them.
+        var enabled = profile == active ? ProfileMods.ReadEnabled(game) : profile.EnabledMods.ToList();
+        var version = Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "1.0.0";
+
+        ModpackManifest manifest;
+        long totalBytes;
+        try
+        {
+            (manifest, totalBytes) = await Task.Run(() =>
+            {
+                var m = ModpackExporter.BuildManifest(game, installer, enabled, profile.Name, version);
+                return (m, ModpackExporter.TotalBytes(game, m));
+            });
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Log.Error("Reading mods for a modpack failed", ex);
+            MessageBox.Show(this, $"Couldn't read the mods to export: {ex.Message}", Title, MessageBoxButton.OK, MessageBoxImage.Error);
+            return;
+        }
+        if (manifest.Mods.Count == 0)
+        {
+            MessageBox.Show(this, $"No mods are on in \"{profile.Name}\", so there's nothing to export.", Title,
+                MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+
+        var dlg = new ModpackExportDialog(manifest, totalBytes) { Owner = this };
+        if (dlg.ShowDialog() != true) return;
+        manifest.Name = dlg.PackName;
+        var save = new SaveFileDialog
+        {
+            Title = "Save modpack",
+            Filter = "Modpack (*.s1pack)|*.s1pack",
+            FileName = FileNames.Safe(dlg.PackName) + ModpackFile.Extension,
+        };
+        if (save.ShowDialog(this) != true) return;
+        try
+        {
+            SetStatus($"Exporting \"{manifest.Name}\"…");
+            await Task.Run(() => ModpackExporter.Write(game, manifest, save.FileName));
+            SetStatus($"Exported {manifest.Mods.Count} mod(s) to {save.FileName}.");
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Log.Error("Exporting a modpack failed", ex);
+            MessageBox.Show(this, $"Couldn't export the modpack: {ex.Message}", Title, MessageBoxButton.OK, MessageBoxImage.Error);
+        }
+    }
+
+    private async void ImportModpack_Click(object sender, RoutedEventArgs e)
+    {
+        if (!RequireGame()) return;
+        var dlg = new OpenFileDialog { Title = "Choose a modpack", Filter = "Modpack (*.s1pack)|*.s1pack" };
+        if (dlg.ShowDialog(this) != true) return;
+        await ImportModpackAsync(dlg.FileName);
+    }
+
+    /// <summary>Checks a .s1pack, shows what it holds, installs it and makes a profile from it.</summary>
+    private async Task ImportModpackAsync(string path)
+    {
+        if (!RequireGame() || _profiles == null || _installer == null) return;
+        Profile? created = null;
+        await _installLock.WaitAsync();
+        try
+        {
+            if (!EnsureGameNotRunning("installing")) return;
+            var importer = new ModpackImporter(_game!, _installer);
+            ModpackPreview preview;
+            try
+            {
+                preview = await Task.Run(() => importer.Read(path));
+            }
+            catch (InvalidDataException ex)
+            {
+                MessageBox.Show(this, ex.Message, Title, MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+            try
+            {
+                var dlg = new ModpackImportDialog(preview) { Owner = this };
+                if (dlg.ShowDialog() != true) return;
+                bool overwriteConfigs = dlg.OverwriteConfigs;
+                var packName = string.IsNullOrWhiteSpace(preview.Manifest.Name) ? Path.GetFileNameWithoutExtension(path) : preview.Manifest.Name;
+                SetStatus($"Installing \"{packName}\"…");
+                var records = await Task.Run(() => importer.Install(preview, overwriteConfigs));
+                foreach (var record in records) StampVersions(record, replace: true);
+                created = _profiles.Create(_profiles.UniqueName(packName), ModpackImporter.ProfileEnabledMods(preview.Manifest));
+                RefreshAll();
+                SetStatus($"Installed {records.Count} mod(s) from \"{packName}\" and made the profile \"{created.Name}\".");
+            }
+            finally
+            {
+                ModpackImporter.Cleanup(preview);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException)
+        {
+            Log.Error("Importing a modpack failed", ex);
+            RefreshAll();
+            MessageBox.Show(this, $"Couldn't import the modpack: {ex.Message}", Title, MessageBoxButton.OK, MessageBoxImage.Error);
+        }
+        finally
+        {
+            _installLock.Release();
+        }
+
+        if (created != null &&
+            MessageBox.Show(this, "Switch to it now?", Title, MessageBoxButton.YesNo, MessageBoxImage.Question) == MessageBoxResult.Yes)
+            await SwitchToAsync(created);
     }
 }

@@ -83,6 +83,16 @@ public class ModpackImportTests : IDisposable
     }
 
     [Fact]
+    public void Read_rejects_a_file_that_isnt_a_zip_with_a_plain_message()
+    {
+        var notZip = _tmp.File(Path.Combine("packs", "renamed" + ModpackFile.Extension), "just text");
+
+        var ex = Assert.Throws<InvalidDataException>(() => Read(notZip));
+
+        Assert.Contains("isn't a modpack", ex.Message);
+    }
+
+    [Fact]
     public void Read_rejects_a_newer_format()
     {
         var m = Manifest(Mod("Foo", "Mods/Foo.dll"));
