@@ -39,6 +39,9 @@ public static class SaveSlots
     public const int Max = 20;
     public const int SaveExpansionNexusId = 2374;
     private const int SaveExpansionDefault = 10;
+    // Save Expansion 1.0.1's MelonPreferences category and entry.
+    private const string SaveExpansionCategory = "SaveExpansion";
+    private const string SlotCapacityEntry = "SlotCapacity";
 
     public static int Count(GameInstall game)
     {
@@ -53,7 +56,10 @@ public static class SaveSlots
 
     private static string Letters(string s) => new(s.Where(char.IsLetterOrDigit).Select(char.ToLowerInvariant).ToArray());
 
-    /// <summary>Save Expansion's capacity from MelonLoader's settings: the number under [SaveExpansion] whose name says "capacity".</summary>
+    /// <summary>
+    /// Save Expansion's capacity from MelonLoader's settings ("SlotCapacity = 15" under [SaveExpansion]), rounded up to
+    /// 10, 15 or 20 the way the mod rounds it. Null when the setting isn't there or isn't a number.
+    /// </summary>
     private static int? ReadCapacity(string cfgPath)
     {
         try
@@ -66,16 +72,18 @@ public static class SaveSlots
                 if (line.StartsWith('#')) continue;
                 if (line.StartsWith('[') && line.EndsWith(']'))
                 {
-                    section = Letters(line[1..^1]);
+                    section = line[1..^1].Trim();
                     continue;
                 }
                 var eq = line.IndexOf('=');
-                if (section != "saveexpansion" || eq <= 0 || !line[..eq].Contains("capacity", StringComparison.OrdinalIgnoreCase)) continue;
+                if (eq <= 0 || !string.Equals(section, SaveExpansionCategory, StringComparison.OrdinalIgnoreCase) ||
+                    !string.Equals(line[..eq].Trim().Trim('"'), SlotCapacityEntry, StringComparison.OrdinalIgnoreCase)) continue;
                 var value = line[(eq + 1)..];
                 var comment = value.IndexOf('#');
                 if (comment >= 0) value = value[..comment];
-                if (int.TryParse(value.Trim().Trim('"'), NumberStyles.Integer, CultureInfo.InvariantCulture, out var n))
-                    return Math.Clamp(n, Vanilla, Max);
+                if (int.TryParse(value.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var n))
+                    return n <= 10 ? 10 : n <= 15 ? 15 : Max;
+                return null;
             }
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { /* the default will do */ }
