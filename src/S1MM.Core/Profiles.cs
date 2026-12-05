@@ -137,6 +137,153 @@ public sealed class ProfileStore
         string.IsNullOrWhiteSpace(name) ? throw new ArgumentException("A profile needs a name.", nameof(name)) : name.Trim();
 }
 
+public sealed record SwitchResult(Profile Active, IReadOnlyList<string> MissingMods, string? BackupZip);
+
+/// <summary>How far a profile switch got; kept on disk while it runs so a crash can be undone at the next start.</summary>
+internal sealed record SwitchJournal(string FromId, string ToId, string Step);
+
+/// <summary>
+/// Switches profiles: backs up the Saves folder, sets the old profile's saves aside, brings the new profile's saves in
+/// and turns its mods on. If any step fails, everything is put back the way it was.
+/// </summary>
+public sealed class ProfileSwitcher
+{
+    // In order. Undoing a step that never ran is harmless: its folders are empty.
+    private static readonly string[] Steps = { "backup", "saves-out", "saves-in", "mods" };
+
+    private readonly ProfileStore _store;
+    private readonly GameInstall _game;
+    private readonly string _savesDir;
+    private readonly string _backupsDir;
+
+    public ProfileSwitcher(ProfileStore store, GameInstall game, string savesDir, string backupsDir)
+    {
+        _store = store;
+        _game = game;
+        _savesDir = savesDir;
+        _backupsDir = backupsDir;
+    }
+
+    /// <summary>Tests use this to fail a switch at a given step: "backup", "saves-out", "saves-in", "mods" or "commit".</summary>
+    internal Action<string>? StepHook { get; set; }
+
+    internal static string JournalPath(ProfileStore store) => Path.Combine(store.Dir, "switch.json");
+
+    public SwitchResult Switch(Profile to)
+    {
+        var from = _store.Active ?? throw new InvalidOperationException("There's no active profile to switch from.");
+        if (to == from) return new SwitchResult(from, Array.Empty<string>(), null);
+        if (File.Exists(JournalPath(_store)))
+            throw new InvalidOperationException("The last profile switch didn't finish. Restart S1MM so it can undo it, then try again.");
+        var setAside = _store.SavesDirFor(from);
+        if (Directory.Exists(setAside) && Directory.EnumerateFileSystemEntries(setAside).Any())
+            throw new InvalidOperationException(
+                $"\"{from.Name}\" is active but also has saves set aside in {setAside}. " +
+                "Move them into the game's Saves folder or delete them, then try again. Nothing was changed.");
+
+        from.EnabledMods = ProfileMods.ReadEnabled(_game);
+        _store.Save();
+
+        var journal = new SwitchJournal(from.Id, to.Id, Steps[0]);
+        void Enter(string step)
+        {
+            journal = journal with { Step = step };
+            WriteJournal(journal);
+            StepHook?.Invoke(step);
+        }
+
+        try
+        {
+            Enter("backup");
+            var zip = SaveFolders.Backup(_savesDir, _backupsDir, from.Name);
+
+            Enter("saves-out");
+            SaveFolders.MoveContents(_savesDir, setAside);
+
+            Enter("saves-in");
+            SaveFolders.MoveContents(_store.SavesDirFor(to), _savesDir);
+            Directory.CreateDirectory(_savesDir);
+
+            Enter("mods");
+            var applied = ProfileMods.Apply(_game, to.EnabledMods);
+
+            StepHook?.Invoke("commit");
+            _store.SetActive(to);
+            File.Delete(JournalPath(_store));
+            return new SwitchResult(to, applied.Missing, zip);
+        }
+        catch (Exception failure)
+        {
+            try
+            {
+                Rollback(journal, from, to);
+            }
+            catch (Exception undo)
+            {
+                // The journal stays, so the next start tries the rest of the undo again.
+                throw new IOException(
+                    $"Switching to \"{to.Name}\" failed ({failure.Message}), and undoing it didn't finish either ({undo.Message}). " +
+                    "S1MM will try again the next time it starts.", failure);
+            }
+            File.Delete(JournalPath(_store));
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Call at startup: if a switch was cut short (a crash, a power cut), puts everything back as it was before it
+    /// and returns a message for the user. Returns null when there was nothing to undo.
+    /// </summary>
+    public string? RecoverInterruptedSwitch()
+    {
+        var path = JournalPath(_store);
+        if (!File.Exists(path)) return null;
+
+        SwitchJournal? journal = null;
+        try { journal = JsonSerializer.Deserialize<SwitchJournal>(File.ReadAllText(path)); }
+        catch (JsonException) { }
+        var from = _store.Profiles.FirstOrDefault(p => p.Id == journal?.FromId);
+        var to = _store.Profiles.FirstOrDefault(p => p.Id == journal?.ToId);
+        if (journal == null || from == null || to == null || Array.IndexOf(Steps, journal.Step) < 0)
+        {
+            File.Move(path, path + ".bad", overwrite: true);
+            return "The last profile switch didn't finish, and S1MM couldn't tell how to undo it. " +
+                   $"Check your saves in {_savesDir}. The switch record was kept as {path}.bad.";
+        }
+
+        Rollback(journal, from, to);
+        File.Delete(path);
+        return $"The last profile switch didn't finish, so it was undone. You're on \"{from.Name}\".";
+    }
+
+    /// <summary>Undoes the steps the journal reached, newest first, recording each undo so running it twice is safe.</summary>
+    private void Rollback(SwitchJournal journal, Profile from, Profile to)
+    {
+        bool Reached(string step) => Array.IndexOf(Steps, journal.Step) >= Array.IndexOf(Steps, step);
+
+        if (Reached("saves-in"))
+        {
+            SaveFolders.MoveContents(_savesDir, _store.SavesDirFor(to));
+            WriteJournal(journal = journal with { Step = "saves-out" });
+        }
+        if (Reached("saves-out"))
+        {
+            SaveFolders.MoveContents(_store.SavesDirFor(from), _savesDir);
+            WriteJournal(journal = journal with { Step = "backup" });
+        }
+        ProfileMods.Apply(_game, from.EnabledMods);
+        _store.SetActive(from);
+    }
+
+    private void WriteJournal(SwitchJournal journal)
+    {
+        var path = JournalPath(_store);
+        Directory.CreateDirectory(_store.Dir);
+        File.WriteAllText(path + ".tmp", JsonSerializer.Serialize(journal));
+        File.Move(path + ".tmp", path, overwrite: true);
+    }
+}
+
 /// <summary>Reads and applies which mods are on, by game-relative path.</summary>
 public static class ProfileMods
 {
